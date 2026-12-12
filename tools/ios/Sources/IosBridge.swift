@@ -931,19 +931,23 @@ private final class RustudioIosBridge: NSObject {
     }
 
     func playVoiceAudio(_ pcm: Data) {
-        guard pcm.count >= 2, pcm.count.isMultiple(of: 2),
-              let player = voicePlayer, let format = voicePcmFormat else { return }
-        let frames = pcm.count / MemoryLayout<Int16>.size
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
-              let destination = buffer.int16ChannelData?.pointee else { return }
-        buffer.frameLength = AVAudioFrameCount(frames)
-        pcm.withUnsafeBytes { raw in
-            if let source = raw.bindMemory(to: Int16.self).baseAddress {
-                destination.update(from: source, count: frames)
+        guard pcm.count >= 2, pcm.count.isMultiple(of: 2) else { return }
+        // Keep AVAudioEngine/AVAudioPlayerNode access on main. Dispatch preserves
+        // chunk order while the WebSocket worker remains free to receive events.
+        DispatchQueue.main.async {
+            guard let player = self.voicePlayer, let format = self.voicePcmFormat else { return }
+            let frames = pcm.count / MemoryLayout<Int16>.size
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+                  let destination = buffer.int16ChannelData?.pointee else { return }
+            buffer.frameLength = AVAudioFrameCount(frames)
+            pcm.withUnsafeBytes { raw in
+                if let source = raw.bindMemory(to: Int16.self).baseAddress {
+                    destination.update(from: source, count: frames)
+                }
             }
+            player.scheduleBuffer(buffer, completionHandler: nil)
+            if !player.isPlaying { player.play() }
         }
-        player.scheduleBuffer(buffer, completionHandler: nil)
-        if !player.isPlaying { player.play() }
     }
 
     func stopVoiceCapture() {
