@@ -652,8 +652,35 @@ impl Editor {
         }
     }
 
-    /// Main dockable AI Assistant panel UI.
+    /// Main dockable AI Assistant panel UI. Full-page mode reuses the same chat
+    /// renderer in a foreground area, preserving one transcript/composer/agent loop.
     pub fn assistant_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let full_page = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("assistant_full_page")).unwrap_or(false));
+        if full_page {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::new("assistant_full_page_surface"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .interactable(true)
+                .show(&ctx, |area_ui| {
+                    let (rect, _) = area_ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                    let mut content = area_ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    content.set_clip_rect(rect);
+                    content.set_min_size(rect.size());
+                    content.set_max_size(rect.size());
+                    egui::Frame::new()
+                        .fill(canvas_bg())
+                        .stroke(Stroke::new(1.0, border_subtle()))
+                        .inner_margin(Margin::same(10))
+                        .show(&mut content, |content_ui| self.assistant_ui_contents(content_ui));
+                });
+            return;
+        }
+        self.assistant_ui_contents(ui);
+    }
+
+    fn assistant_ui_contents(&mut self, ui: &mut egui::Ui) {
         let panel_rect = ui.available_rect_before_wrap();
         ui.set_max_width(panel_rect.width().max(80.0));
         let bg = canvas_bg();
@@ -1585,6 +1612,19 @@ impl Editor {
         let mut compact_now = false;
         let mut toggle_auto: Option<bool> = None;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let full_page = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("assistant_full_page")).unwrap_or(false));
+            if icon_btn(
+                ui,
+                if full_page { "arrows-minimize" } else { "arrows-maximize" },
+                14.0,
+                26.0,
+                text_muted(),
+                if full_page { "Exit full-page chat" } else { "Open full-page chat" },
+            ).clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("assistant_full_page"), !full_page));
+                ui.ctx().request_repaint();
+            }
+
             // Overflow menu button (⋯)
             let more_resp = icon_btn(ui, "dots", 16.0, 26.0, text_muted(), "Assistant options");
             if more_resp.clicked() {
