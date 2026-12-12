@@ -124,6 +124,17 @@ jobs:
           fi
           echo "$PLIST" | grep -q 'NSLocationWhenInUseUsageDescription'
 
+          # Permission must be requested on opt-in, not only after a client connects.
+          grep -q 'requestWhenInUseAuthorization' tools/ios/Sources/McpBackgroundKeepAlive.swift
+          grep -q 'CLBackgroundActivitySession' tools/ios/Sources/McpBackgroundKeepAlive.swift
+          grep -q 'setConfiguration(enabled newEnabled: Bool, clientActive newClientActive: Bool)' tools/ios/Sources/McpBackgroundKeepAlive.swift
+          grep -q 'rustudio_ios_mcp_background_keepalive_set_enabled(_ enabled: Int32, _ clientActive: Int32)' tools/ios/Sources/McpBackgroundKeepAlive.swift
+          grep -q 'rustudio_ios_mcp_background_keepalive_set_enabled(enabled: i32, client_active: i32)' crates/rustudio-core/src/ios_ffi.rs
+          if grep -q 'scheduleBackgroundArm\|armDelay\|armTimer' tools/ios/Sources/McpBackgroundKeepAlive.swift; then
+            echo "::error::Background keep-alive must not depend on a timer firing after suspension"
+            exit 1
+          fi
+
           # The SDK it was built against, and the deployment target it kept.
           # `otool -l` prints the platform by number, so `-v` is what names it.
           otool -lv "$APP" | grep -A6 'LC_BUILD_VERSION' | tee /tmp/build-version.txt
