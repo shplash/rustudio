@@ -1310,168 +1310,167 @@ impl Editor {
             .assistant
             .active_thread()
             .map_or(0, |t| t.compact_markers.len());
+        let pct = (snap.fraction * 100.0).clamp(0.0, 100.0);
 
+        // Put the information users need first; keep tuning knobs out of the way.
         hub_card(ui, |ui| {
-            ui.label(RichText::new("Active Chat Context").size(13.0).strong().color(theme::text()));
-            ui.add_space(4.0);
-            let pct = snap.fraction * 100.0;
-            ui.label(
-                RichText::new(format!(
-                    "{} / {} ({pct:.1}%) · {} · {} compact marker(s)",
-                    format_tokens(snap.used_tokens),
-                    format_tokens(snap.max_tokens),
-                    if snap.exact { "provider usage" } else { "estimated" },
-                    marker_count,
-                ))
-                .size(12.0)
-                .color(theme::text()),
-            );
-            if snap.compact_threshold_tokens > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "Auto-compact triggers at ~{} tokens{}",
-                        format_tokens(snap.compact_threshold_tokens),
-                        if snap.effective_cap_override {
-                            " (practical cap active)"
-                        } else {
-                            ""
-                        }
-                    ))
-                    .size(11.0)
-                    .color(theme::text_dim()),
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Context usage").size(14.0).strong().color(theme::text()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{pct:.1}%")).size(13.0).strong().color(theme::accent()));
+                });
+            });
+            ui.add_space(5.0);
+            let used = format_tokens(snap.used_tokens);
+            let max = format_tokens(snap.max_tokens);
+            ui.label(RichText::new(format!("{used} of {max} tokens")).size(13.0).color(theme::text()));
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), egui::Sense::hover());
+            ui.painter().rect_filled(bar, 4.0, theme::panel_alt());
+            let fill_w = bar.width() * snap.fraction.clamp(0.0, 1.0);
+            if fill_w > 0.0 {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(bar.min, Vec2::new(fill_w, bar.height())),
+                    4.0,
+                    if snap.fraction >= 0.85 { theme::error() } else if snap.fraction >= 0.65 { theme::warn() } else { theme::accent() },
                 );
+            }
+            ui.add_space(5.0);
+            ui.label(RichText::new(format!(
+                "{} usage · {} compacted context marker(s)",
+                if snap.exact { "Provider-reported" } else { "Estimated" },
+                marker_count,
+            )).size(11.5).color(theme::text_dim()));
+            if snap.compact_threshold_tokens > 0 {
+                ui.label(RichText::new(format!(
+                    "Automatic compaction at approximately {} tokens{}",
+                    format_tokens(snap.compact_threshold_tokens),
+                    if snap.effective_cap_override { " · custom cap active" } else { "" },
+                )).size(11.5).color(theme::text_dim()));
             }
         });
 
-        ui.add_space(10.0);
-
+        ui.add_space(8.0);
         let mut cfg_changed = false;
         hub_card(ui, |ui| {
-            ui.label(RichText::new("Automatic Compaction Policy").size(13.0).strong().color(theme::text()));
-            ui.add_space(6.0);
-            if ui
-                .checkbox(
-                    &mut self.assistant.byok.compaction.auto_compact_enabled,
-                    "Enable automatic context compaction",
-                )
-                .changed()
-            {
+            ui.label(RichText::new("Automatic compaction").size(13.0).strong().color(theme::text()));
+            ui.add_space(5.0);
+            if ui.checkbox(
+                &mut self.assistant.byok.compaction.auto_compact_enabled,
+                "Automatically compact long conversations",
+            ).changed() {
                 cfg_changed = true;
             }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Threshold:").size(12.0).color(theme::text()));
-                if ui
-                    .add(
-                        egui::Slider::new(
-                            &mut self.assistant.byok.compaction.auto_compact_threshold_pct,
-                            50..=95,
-                        )
-                        .suffix("%"),
-                    )
-                    .changed()
-                {
+            if self.assistant.byok.compaction.auto_compact_enabled {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Trigger").size(12.0).color(theme::text()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{}%", self.assistant.byok.compaction.auto_compact_threshold_pct)).size(12.0).strong().color(theme::text()));
+                    });
+                });
+                if ui.add(egui::Slider::new(
+                    &mut self.assistant.byok.compaction.auto_compact_threshold_pct,
+                    50..=95,
+                ).suffix("%")).changed() {
                     cfg_changed = true;
                 }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Keep Recent User Turns:").size(12.0).color(theme::text()));
-                let mut turns = self.assistant.byok.compaction.keep_recent_user_turns as i32;
-                if hub_pill(ui, "-", false, touch).clicked() && turns > 1 {
-                    turns -= 1;
-                    self.assistant.byok.compaction.keep_recent_user_turns = turns as usize;
-                    cfg_changed = true;
-                }
-                ui.label(RichText::new(format!("{turns}")).size(12.5).strong());
-                if hub_pill(ui, "+", false, touch).clicked() && turns < 8 {
-                    turns += 1;
-                    self.assistant.byok.compaction.keep_recent_user_turns = turns as usize;
-                    cfg_changed = true;
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Practical Context Window Cap (optional — recommended when gateways limit 1.05M windows)")
-                    .size(11.5)
-                    .color(theme::text_dim()),
-            );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let cur_cap = self.assistant.byok.compaction.practical_window_cap;
-                for (lbl, cap_opt) in [
-                    ("Model Max", None),
-                    ("128K", Some(128_000)),
-                    ("200K", Some(200_000)),
-                    ("400K", Some(400_000)),
-                    ("600K", Some(600_000)),
-                ] {
-                    if hub_pill(ui, lbl, cur_cap == cap_opt, touch).clicked() {
-                        self.assistant.byok.compaction.practical_window_cap = cap_opt;
-                        self.assistant.hub_draft.practical_cap_input =
-                            cap_opt.map(|v| v.to_string()).unwrap_or_default();
-                        cfg_changed = true;
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    Vec2::new(140.0, if touch { 32.0 } else { 24.0 }),
-                    egui::TextEdit::singleline(&mut self.assistant.hub_draft.practical_cap_input)
-                        .hint_text("Custom tokens"),
-                );
-                if hub_pill(ui, "Apply Cap", false, touch).clicked() {
-                    let raw = self.assistant.hub_draft.practical_cap_input.trim();
-                    if raw.is_empty() {
-                        self.assistant.byok.compaction.practical_window_cap = None;
-                        cfg_changed = true;
-                    } else if let Ok(v) = raw.parse::<u32>() {
-                        self.assistant.byok.compaction.practical_window_cap = Some(v.max(8_192));
-                        cfg_changed = true;
-                    }
-                }
-            });
+            }
+            egui::CollapsingHeader::new("Advanced compaction settings")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Keep recent user turns").size(12.0).color(theme::text()));
+                        let mut turns = self.assistant.byok.compaction.keep_recent_user_turns as i32;
+                        if hub_pill(ui, "−", false, touch).clicked() && turns > 1 {
+                            turns -= 1;
+                            self.assistant.byok.compaction.keep_recent_user_turns = turns as usize;
+                            cfg_changed = true;
+                        }
+                        ui.label(RichText::new(format!("{turns}")).size(12.5).strong());
+                        if hub_pill(ui, "+", false, touch).clicked() && turns < 8 {
+                            turns += 1;
+                            self.assistant.byok.compaction.keep_recent_user_turns = turns as usize;
+                            cfg_changed = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Practical context-window cap").size(11.5).color(theme::text_dim()));
+                    ui.horizontal_wrapped(|ui| {
+                        let cur_cap = self.assistant.byok.compaction.practical_window_cap;
+                        for (label, cap) in [
+                            ("Model max", None),
+                            ("128K", Some(128_000)),
+                            ("200K", Some(200_000)),
+                            ("400K", Some(400_000)),
+                            ("600K", Some(600_000)),
+                        ] {
+                            if hub_pill(ui, label, cur_cap == cap, touch).clicked() {
+                                self.assistant.byok.compaction.practical_window_cap = cap;
+                                self.assistant.hub_draft.practical_cap_input = cap.map(|v| v.to_string()).unwrap_or_default();
+                                cfg_changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            Vec2::new((ui.available_width() - 84.0).max(90.0), if touch { 32.0 } else { 24.0 }),
+                            egui::TextEdit::singleline(&mut self.assistant.hub_draft.practical_cap_input)
+                                .hint_text("Custom token limit"),
+                        );
+                        if hub_pill(ui, "Apply", false, touch).clicked() {
+                            let raw = self.assistant.hub_draft.practical_cap_input.trim();
+                            if raw.is_empty() {
+                                self.assistant.byok.compaction.practical_window_cap = None;
+                                cfg_changed = true;
+                            } else if let Ok(value) = raw.parse::<u32>() {
+                                self.assistant.byok.compaction.practical_window_cap = Some(value.max(8_192));
+                                cfg_changed = true;
+                            }
+                        }
+                    });
+                });
         });
 
         if cfg_changed {
-            self.assistant.byok.compaction =
-                self.assistant.byok.compaction.clone().normalized();
+            self.assistant.byok.compaction = self.assistant.byok.compaction.clone().normalized();
             self.assistant.byok.save();
         }
 
-        ui.add_space(10.0);
-
+        ui.add_space(8.0);
         hub_card(ui, |ui| {
-            ui.label(RichText::new("Manual Compaction & Recovery").size(13.0).strong().color(theme::text()));
-            ui.add_space(4.0);
-            let field_w = ui.available_width().max(120.0);
-            ui.add_sized(
-                Vec2::new(field_w, if touch { 32.0 } else { 24.0 }),
-                egui::TextEdit::singleline(&mut self.assistant.hub_draft.compact_focus_input)
-                    .hint_text("Optional focus instruction (e.g. Preserve Luau combat fixes)"),
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if self.assistant.compaction.is_some() {
-                    ui.spinner();
-                    if hub_pill(ui, "Cancel Compaction", false, touch).clicked() {
-                        self.assistant_cancel_compaction();
-                    }
-                } else {
-                    if hub_pill(ui, "Compact Now", true, touch).clicked() {
-                        let focus = {
-                            let s = self.assistant.hub_draft.compact_focus_input.trim();
-                            (!s.is_empty()).then(|| s.to_string())
-                        };
-                        self.assistant_trigger_manual_compact(focus);
-                    }
-                    if marker_count > 0 && hub_pill(ui, "Revert Last Compaction", false, touch).clicked() {
-                        self.assistant_revert_last_compact();
-                    }
-                }
-            });
+            egui::CollapsingHeader::new("Manual compaction & recovery")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Optionally tell the compactor what information to preserve.").size(11.5).color(theme::text_dim()));
+                    let field_w = ui.available_width().max(120.0);
+                    ui.add_sized(
+                        Vec2::new(field_w, if touch { 32.0 } else { 24.0 }),
+                        egui::TextEdit::singleline(&mut self.assistant.hub_draft.compact_focus_input)
+                            .hint_text("Focus instruction (optional)"),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if self.assistant.compaction.is_some() {
+                            ui.spinner();
+                            if hub_pill(ui, "Cancel", false, touch).clicked() {
+                                self.assistant_cancel_compaction();
+                            }
+                        } else {
+                            if hub_pill(ui, "Compact now", true, touch).clicked() {
+                                let focus = {
+                                    let value = self.assistant.hub_draft.compact_focus_input.trim();
+                                    (!value.is_empty()).then(|| value.to_string())
+                                };
+                                self.assistant_trigger_manual_compact(focus);
+                            }
+                            if marker_count > 0 && hub_pill(ui, "Revert last compact", false, touch).clicked() {
+                                self.assistant_revert_last_compact();
+                            }
+                        }
+                    });
+                });
         });
     }
 
