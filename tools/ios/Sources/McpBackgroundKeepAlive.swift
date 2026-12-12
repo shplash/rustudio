@@ -126,8 +126,10 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
     }
 
     private func enteredForeground() {
-        // Keep the stream alive while the paired MCP client is active. This
-        // ensures it is established before the next background transition.
+        // Re-check global Location Services and authorization after returning
+        // from Settings, then re-arm if the connected MCP client is still active.
+        guard enabled else { return }
+        requestOrPrepareAuthorization()
     }
 
     private func startBackgroundLocation() {
