@@ -6,6 +6,8 @@ import GameController
 import Metal
 import ObjectiveC
 import os
+import SafariServices
+import Security
 import UIKit
 import UniformTypeIdentifiers
 
@@ -620,6 +622,7 @@ private final class RustudioIosBridge: NSObject {
     private var activeScopedURLs: [URL] = []
     private var activePickerDelegate: DocumentPickerCoordinator?
     private var activeExportPickerDelegate: DocumentPickerCoordinator?
+    private var activeAuthSafariVC: SFSafariViewController?
     private var pickSequence: UInt64 = 0
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
@@ -1933,6 +1936,80 @@ private final class RustudioIosBridge: NSObject {
         }
     }
 
+    func openAuthSession(_ urlStr: String) {
+        guard let url = URL(string: urlStr) else { return }
+        DispatchQueue.main.async {
+            if let presenter = self.topViewController() {
+                if let existing = self.activeAuthSafariVC {
+                    existing.dismiss(animated: false)
+                    self.activeAuthSafariVC = nil
+                }
+                let safari = SFSafariViewController(url: url)
+                safari.modalPresentationStyle = .pageSheet
+                safari.dismissButtonStyle = .cancel
+                self.activeAuthSafariVC = safari
+                presenter.present(safari, animated: true)
+            } else {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
+        }
+    }
+
+    func dismissAuthSession() {
+        DispatchQueue.main.async {
+            if let vc = self.activeAuthSafariVC {
+                self.activeAuthSafariVC = nil
+                vc.dismiss(animated: true)
+            }
+        }
+    }
+
+    func keychainSet(key: String, data: Data) -> Int32 {
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "rustudio",
+            kSecAttrAccount as String: key,
+        ]
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let updateAttrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            return SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+        }
+        return status
+    }
+
+    func keychainGet(key: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "rustudio",
+            kSecAttrAccount as String: key,
+            kSecReturnData as String: kCFBooleanTrue as Any,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return data
+    }
+
+    func keychainDelete(key: String) -> Int32 {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "rustudio",
+            kSecAttrAccount as String: key,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return (status == errSecItemNotFound) ? errSecSuccess : status
+    }
+
     func presentAlert(title: String, body: String) {
         DispatchQueue.main.async {
             guard let presenter = self.topViewController() else { return }
@@ -2325,6 +2402,65 @@ public func rustudio_ios_share_text(
 public func rustudio_ios_open_url(_ url: UnsafePointer<CChar>?) {
     guard let url else { return }
     RustudioIosBridge.shared.openURL(String(cString: url))
+}
+
+@_cdecl("rustudio_ios_open_auth_session")
+public func rustudio_ios_open_auth_session(_ url: UnsafePointer<CChar>?) {
+    guard let url else { return }
+    RustudioIosBridge.shared.openAuthSession(String(cString: url))
+}
+
+@_cdecl("rustudio_ios_dismiss_auth_session")
+public func rustudio_ios_dismiss_auth_session() {
+    RustudioIosBridge.shared.dismissAuthSession()
+}
+
+@_cdecl("rustudio_ios_keychain_set")
+public func rustudio_ios_keychain_set(
+    _ key: UnsafePointer<CChar>?,
+    _ data: UnsafePointer<UInt8>?,
+    _ len: UInt
+) -> Int32 {
+    guard let key, let data else { return -1 }
+    let keyStr = String(cString: key)
+    let rawData = Data(bytes: data, count: Int(len))
+    return RustudioIosBridge.shared.keychainSet(key: keyStr, data: rawData)
+}
+
+@_cdecl("rustudio_ios_keychain_get")
+public func rustudio_ios_keychain_get(
+    _ key: UnsafePointer<CChar>?,
+    _ outLen: UnsafeMutablePointer<UInt>?
+) -> UnsafeMutablePointer<UInt8>? {
+    guard let key else { return nil }
+    let keyStr = String(cString: key)
+    guard let data = RustudioIosBridge.shared.keychainGet(key: keyStr) else {
+        outLen?.pointee = 0
+        return nil
+    }
+    let count = data.count
+    outLen?.pointee = UInt(count)
+    let allocCount = max(count, 1)
+    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: allocCount)
+    if count > 0 {
+        data.copyBytes(to: buf, count: count)
+    }
+    return buf
+}
+
+@_cdecl("rustudio_ios_keychain_free")
+public func rustudio_ios_keychain_free(
+    _ ptr: UnsafeMutablePointer<UInt8>?,
+    _ len: UInt
+) {
+    let _ = len
+    ptr?.deallocate()
+}
+
+@_cdecl("rustudio_ios_keychain_delete")
+public func rustudio_ios_keychain_delete(_ key: UnsafePointer<CChar>?) -> Int32 {
+    guard let key else { return 0 }
+    return RustudioIosBridge.shared.keychainDelete(key: String(cString: key))
 }
 
 @_cdecl("rustudio_ios_low_memory")

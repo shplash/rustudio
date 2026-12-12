@@ -643,59 +643,64 @@ impl Editor {
             .show(ui, |ui| {
                 ui.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
                 self.mobile_error_banner(ui);
-                egui::ScrollArea::vertical()
-                    .id_salt("start_mobile_scroll")
-                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let searching = !self.start.search.trim().is_empty();
-                        if searching {
-                            self.mobile_search_results(ui, compact, &visible_groups, todo);
-                        } else {
-                            match self.start.mobile_tab {
-                                MobileTab::Recent => {
-                                    if portrait {
-                                        self.mobile_quick_actions(ui, compact, todo);
-                                        ui.add_space(12.0);
+                let searching = !self.start.search.trim().is_empty();
+                if !searching && self.start.mobile_tab == MobileTab::Ai {
+                    self.assistant_hub_ui(ui, false, true);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("start_mobile_scroll")
+                        .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if searching {
+                                self.mobile_search_results(ui, compact, &visible_groups, todo);
+                            } else {
+                                match self.start.mobile_tab {
+                                    MobileTab::Recent => {
+                                        if portrait {
+                                            self.mobile_quick_actions(ui, compact, todo);
+                                            ui.add_space(12.0);
+                                        }
+                                        self.mobile_recent_view(ui, compact, todo);
                                     }
-                                    self.mobile_recent_view(ui, compact, todo);
-                                }
-                                MobileTab::Templates => {
-                                    if portrait {
-                                        self.mobile_quick_actions(ui, compact, todo);
-                                        ui.add_space(12.0);
+                                    MobileTab::Templates => {
+                                        if portrait {
+                                            self.mobile_quick_actions(ui, compact, todo);
+                                            ui.add_space(12.0);
+                                        }
+                                        self.mobile_templates_view(ui, compact, todo);
                                     }
-                                    self.mobile_templates_view(ui, compact, todo);
+                                    MobileTab::Mine => self.mobile_experience_view(
+                                        ui,
+                                        compact,
+                                        "mine",
+                                        "My Experiences",
+                                        ExperienceSource::Mine,
+                                        "world",
+                                        "No experiences yet",
+                                        "Experiences owned by your Roblox account will appear here.",
+                                        todo,
+                                    ),
+                                    MobileTab::Shared => self.mobile_experience_view(
+                                        ui,
+                                        compact,
+                                        "shared",
+                                        "Shared with Me",
+                                        ExperienceSource::Shared,
+                                        "share",
+                                        "Nothing shared with you",
+                                        "Team Create experiences shared with your account will appear here.",
+                                        todo,
+                                    ),
+                                    MobileTab::Files => self.mobile_files_view(ui, portrait, todo),
+                                    MobileTab::Groups => self.mobile_groups_view(ui, compact, &visible_groups, todo),
+                                    MobileTab::Ai => {}
                                 }
-                                MobileTab::Mine => self.mobile_experience_view(
-                                    ui,
-                                    compact,
-                                    "mine",
-                                    "My Experiences",
-                                    ExperienceSource::Mine,
-                                    "world",
-                                    "No experiences yet",
-                                    "Experiences owned by your Roblox account will appear here.",
-                                    todo,
-                                ),
-                                MobileTab::Shared => self.mobile_experience_view(
-                                    ui,
-                                    compact,
-                                    "shared",
-                                    "Shared with Me",
-                                    ExperienceSource::Shared,
-                                    "share",
-                                    "Nothing shared with you",
-                                    "Team Create experiences shared with your account will appear here.",
-                                    todo,
-                                ),
-                                MobileTab::Files => self.mobile_files_view(ui, portrait, todo),
-                                MobileTab::Groups => self.mobile_groups_view(ui, compact, &visible_groups, todo),
                             }
-                        }
-                        ui.add_space(20.0);
-                    });
+                            ui.add_space(20.0);
+                        });
+                }
             });
 
         if !portrait && self.start.mobile_url_sheet {
@@ -1011,6 +1016,7 @@ impl Editor {
             (MobileTab::Mine, "Mine"),
             (MobileTab::Shared, "Shared"),
             (MobileTab::Files, "Files"),
+            (MobileTab::Ai, "AI"),
         ];
         if has_groups || self.start.mobile_tab == MobileTab::Groups {
             tabs.push((MobileTab::Groups, "Groups"));
@@ -1192,6 +1198,7 @@ impl Editor {
                     (MobileTab::Mine, "world", "My Experiences"),
                     (MobileTab::Shared, "share", "Shared"),
                     (MobileTab::Files, "folder", "Files"),
+                    (MobileTab::Ai, "sparkles", "AI Assistant"),
                 ];
                 for (tab, icon, label) in items {
                     let selected = self.start.mobile_tab == tab;

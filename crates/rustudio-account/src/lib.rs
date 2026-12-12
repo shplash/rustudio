@@ -68,6 +68,8 @@ pub use session::{CookieSource, Profile, ProfileCache, Session};
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::Cookie;
 pub use store::PublishKeyStore;
+#[cfg(not(target_arch = "wasm32"))]
+pub use store::StorageBackend;
 
 /// Errors produced by the account layer. Kept as plain strings so they can be
 /// shown directly in the editor's Output panel; they never hold the cookie.

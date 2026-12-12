@@ -5,7 +5,15 @@
 //! `wss://realtime-signalr.roblox.com/userhub`) using the signed-in Roblox
 //! session, and executes tool calls against Rustudio's live editor & Luau VM.
 
+pub mod appearance;
 pub mod byok;
+pub mod compaction;
+pub mod hub_ui;
+pub mod oauth;
+pub mod providers;
+pub mod responses;
+pub mod secrets;
+pub mod thinking;
 pub mod tools;
 pub mod ui;
 
@@ -34,7 +42,13 @@ use crate::account::client_snapshot;
 use crate::app::Editor;
 use crate::mcp::Op;
 
+pub use appearance::AssistantAppearanceConfig;
 pub use byok::{AssistantProvider, ByokConfig, ModelOption};
+pub use compaction::{CompactMarker, CompactionConfig, ContextPolicy, ModelCalibration};
+pub use hub_ui::{HubTab, HubUiDraft};
+pub use providers::{ApiProtocol, AuthMethod, CustomProviderConfig, ModelConfig};
+pub use responses::{ReasoningEcho, ResponsesInputMessage, ResponsesOutputEvent};
+pub use thinking::ThinkingLevel;
 
 const MAX_SAVED_THREADS: usize = 40;
 const MAX_TRANSIENT_RETRIES: u8 = 2;
@@ -111,7 +125,7 @@ pub struct ThinkingBlock {
     pub signature: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: String, // "user" | "assistant"
@@ -128,6 +142,8 @@ pub struct ChatMessage {
     pub model_name: Option<String>,
     #[serde(default)]
     pub context_note: Option<String>,
+    #[serde(default)]
+    pub reasoning_echo: Option<ReasoningEcho>,
     #[serde(skip)]
     pub thinking_expanded: bool,
 }
@@ -155,6 +171,9 @@ pub struct ContextSnapshot {
     pub system_and_tools_est: u64,
     pub conversation_est: u64,
     pub model_label: String,
+    pub effective_cap_override: bool,
+    pub compact_threshold_tokens: u64,
+    pub auto_compact_enabled: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +191,18 @@ pub struct Thread {
     pub plan: Option<PlanState>,
     #[serde(default)]
     pub usage: ThreadUsage,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub thinking_override: Option<ThinkingLevel>,
+    #[serde(default)]
+    pub compact_markers: Vec<CompactMarker>,
+    #[serde(default)]
+    pub calibration: ModelCalibration,
+    #[serde(default)]
+    pub uncalibrated_send_used: bool,
 }
 
 impl Thread {
@@ -187,6 +218,39 @@ impl Thread {
             messages: Vec::new(),
             plan: None,
             usage: ThreadUsage::default(),
+            provider_id: None,
+            model_id: None,
+            thinking_override: None,
+            compact_markers: Vec::new(),
+            calibration: ModelCalibration::default(),
+            uncalibrated_send_used: false,
+        }
+    }
+
+    pub fn effective_thinking_level(&self, default_level: ThinkingLevel) -> ThinkingLevel {
+        self.thinking_override.unwrap_or(default_level)
+    }
+
+    pub fn active_compact_marker(&self) -> Option<&CompactMarker> {
+        self.compact_markers
+            .iter()
+            .rev()
+            .find(|cm| self.messages.iter().any(|m| m.id == cm.last_compacted_msg_id))
+    }
+
+    pub fn active_compact_boundary_idx(&self) -> Option<usize> {
+        let cm = self.active_compact_marker()?;
+        self.messages
+            .iter()
+            .position(|m| m.id == cm.last_compacted_msg_id)
+    }
+
+    pub fn post_compact_messages(&self) -> &[ChatMessage] {
+        if let Some(idx) = self.active_compact_boundary_idx() {
+            let next = (idx + 1).min(self.messages.len());
+            &self.messages[next..]
+        } else {
+            &self.messages[..]
         }
     }
 
@@ -208,7 +272,6 @@ impl Thread {
                             .and_then(|v| v.as_str())
                             .map_or(0, str::len);
                     } else if item.get("type").and_then(|v| v.as_str()) == Some("image") {
-                        // Typical vision tile cost (~1,000 tokens ≈ 4,000 chars).
                         chars += 4_000;
                     }
                 }
@@ -217,149 +280,200 @@ impl Thread {
         (chars as u64 + 3) / 4
     }
 
-    /// Converts the thread's UI messages into the wire `ApiMessage` history.
-    ///
-    /// When `include_latest_image` is `true` (BYOK multimodal providers like Anthropic/OpenAI/Gemini),
-    /// the most recent screenshot `image` block is kept so the model directly sees the viewport,
-    /// while older screenshots are stripped to keep payloads small.
-    /// When `false` (Roblox's text-only default agent), all raw `image` blocks are stripped.
     pub fn to_api_messages(&self, include_latest_image: bool) -> Vec<ApiMessage> {
-        // Locate the latest message+tool_call index that contains an image block.
-        let latest_img_loc = if include_latest_image {
-            let mut found = None;
-            for (mi, msg) in self.messages.iter().enumerate() {
-                for (ti, tc) in msg.tool_calls.iter().enumerate() {
-                    if tc
-                        .result_content
-                        .iter()
-                        .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
-                    {
-                        found = Some((mi, ti));
-                    }
-                }
-            }
-            found
-        } else {
-            None
-        };
+        convert_chat_slice_to_api(&self.messages, include_latest_image)
+    }
 
-        let mut out: Vec<ApiMessage> = Vec::new();
-        for (mi, msg) in self.messages.iter().enumerate() {
-            if msg.role == "user" {
-                let mut text = msg.text.clone();
-                if let Some(ctx) = &msg.context_note {
-                    if !ctx.is_empty() {
-                        text = format!("{ctx}\n\n{text}");
-                    }
-                }
-                if !text.trim().is_empty() {
-                    let block = ContentBlock::Text { text };
-                    if out.last().is_some_and(|prev| prev.role == "user") {
-                        out.last_mut().unwrap().content.push(block);
-                    } else {
-                        out.push(ApiMessage {
-                            role: "user".into(),
-                            content: vec![block],
-                        });
-                    }
-                }
-            } else if msg.role == "assistant" {
-                let mut blocks = Vec::new();
-                // Upstream Anthropic/Roblox rejects Thinking blocks with missing,
-                // empty, or concatenated/tampered signatures. Emit per-block
-                // thinking entries when tracked; fall back to legacy single-block
-                // fields for older persisted threads.
-                if !msg.thinking_blocks.is_empty() {
-                    for tb in &msg.thinking_blocks {
-                        if !tb.thinking.is_empty() {
-                            if let Some(sig) = tb.signature.as_deref().filter(|s| !s.is_empty()) {
-                                blocks.push(ContentBlock::Thinking {
-                                    thinking: tb.thinking.clone(),
-                                    signature: sig.to_string(),
-                                });
-                            }
-                        }
-                    }
-                } else if !msg.thinking.is_empty() {
-                    if let Some(sig) = msg.thinking_signature.as_deref().filter(|s| !s.is_empty()) {
-                        blocks.push(ContentBlock::Thinking {
-                            thinking: msg.thinking.clone(),
-                            signature: sig.to_string(),
-                        });
-                    }
-                }
-                if !msg.text.trim().is_empty() {
-                    blocks.push(ContentBlock::Text {
-                        text: msg.text.clone(),
-                    });
-                }
-                let mut completed_tools = Vec::new();
-                for (ti, tc) in msg.tool_calls.iter().enumerate() {
-                    // Never emit a dangling ToolUse without a matching ToolResult
-                    // (e.g. from an interrupted or errored mid-stream turn), which
-                    // causes upstream `api_status_error` / HTTP 400 on future turns.
-                    if !matches!(
-                        tc.status,
-                        ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
-                    ) {
-                        continue;
-                    }
-                    let tool_input = if tc.input.is_object() {
-                        tc.input.clone()
-                    } else {
-                        json!({})
-                    };
-                    blocks.push(ContentBlock::ToolUse {
-                        id: tc.id.clone(),
-                        name: tc.name.clone(),
-                        input: tool_input,
-                        thought_signature: tc.thought_signature.clone(),
-                    });
-                    let keep_img = latest_img_loc == Some((mi, ti));
-                    let mut content: Vec<J> = tc
-                        .result_content
-                        .iter()
-                        .filter_map(|b| sanitize_tool_result_block(b, keep_img))
-                        .collect();
-                    if content.is_empty() {
-                        let fallback = if tc.output_preview.trim().is_empty() {
-                            "[Tool completed]".to_string()
-                        } else {
-                            tc.output_preview.clone()
-                        };
-                        content.push(json!({ "type": "text", "text": fallback }));
-                    }
-                    completed_tools.push(ContentBlock::ToolResult {
-                        id: tc.id.clone(),
-                        name: tc.name.clone(),
-                        content,
-                        is_error: Some(tc.is_error || tc.status == ToolCallStatus::Denied),
-                    });
-                }
-                if !blocks.is_empty() {
-                    if out.last().is_some_and(|prev| prev.role == "assistant") {
-                        out.last_mut().unwrap().content.extend(blocks);
-                    } else {
-                        out.push(ApiMessage {
-                            role: "assistant".into(),
-                            content: blocks,
-                        });
-                    }
-                }
-                if !completed_tools.is_empty() {
-                    if out.last().is_some_and(|prev| prev.role == "user") {
-                        out.last_mut().unwrap().content.extend(completed_tools);
-                    } else {
-                        out.push(ApiMessage {
-                            role: "user".into(),
-                            content: completed_tools,
-                        });
-                    }
-                }
+    pub fn effective_api_messages(&self, include_latest_image: bool) -> Vec<ApiMessage> {
+        self.effective_responses_messages(include_latest_image)
+            .into_iter()
+            .map(|rm| ApiMessage {
+                role: rm.role,
+                content: rm.content,
+            })
+            .collect()
+    }
+
+    pub fn effective_responses_messages(
+        &self,
+        include_latest_image: bool,
+    ) -> Vec<ResponsesInputMessage> {
+        let mut out: Vec<ResponsesInputMessage> = Vec::new();
+        if let Some(cm) = self.active_compact_marker() {
+            out.push(ResponsesInputMessage {
+                role: "user".into(),
+                content: vec![ContentBlock::Text {
+                    text: compaction::compact_summary_wrapped_text(&cm.summary),
+                }],
+                reasoning_echo: None,
+            });
+        }
+        let post = convert_chat_slice_to_responses(self.post_compact_messages(), include_latest_image);
+        for rm in post {
+            if rm.role == "user"
+                && out.last().is_some_and(|prev| prev.role == "user")
+                && !rm.content.is_empty()
+            {
+                out.last_mut().unwrap().content.extend(rm.content);
+            } else {
+                out.push(rm);
             }
         }
         out
     }
+}
+
+pub fn convert_chat_slice_to_api(
+    messages: &[ChatMessage],
+    include_latest_image: bool,
+) -> Vec<ApiMessage> {
+    convert_chat_slice_to_responses(messages, include_latest_image)
+        .into_iter()
+        .map(|rm| ApiMessage {
+            role: rm.role,
+            content: rm.content,
+        })
+        .collect()
+}
+
+pub fn convert_chat_slice_to_responses(
+    messages: &[ChatMessage],
+    include_latest_image: bool,
+) -> Vec<ResponsesInputMessage> {
+    let latest_img_loc = if include_latest_image {
+        let mut found = None;
+        for (mi, msg) in messages.iter().enumerate() {
+            for (ti, tc) in msg.tool_calls.iter().enumerate() {
+                if tc
+                    .result_content
+                    .iter()
+                    .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
+                {
+                    found = Some((mi, ti));
+                }
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    let mut out: Vec<ResponsesInputMessage> = Vec::new();
+    for (mi, msg) in messages.iter().enumerate() {
+        if msg.role == "user" {
+            let mut text = msg.text.clone();
+            if let Some(ctx) = &msg.context_note {
+                if !ctx.is_empty() {
+                    text = format!("{ctx}\n\n{text}");
+                }
+            }
+            if !text.trim().is_empty() {
+                let block = ContentBlock::Text { text };
+                if out.last().is_some_and(|prev| prev.role == "user") {
+                    out.last_mut().unwrap().content.push(block);
+                } else {
+                    out.push(ResponsesInputMessage {
+                        role: "user".into(),
+                        content: vec![block],
+                        reasoning_echo: None,
+                    });
+                }
+            }
+        } else if msg.role == "assistant" {
+            let mut blocks = Vec::new();
+            if !msg.thinking_blocks.is_empty() {
+                for tb in &msg.thinking_blocks {
+                    if !tb.thinking.is_empty() {
+                        if let Some(sig) = tb.signature.as_deref().filter(|s| !s.is_empty()) {
+                            blocks.push(ContentBlock::Thinking {
+                                thinking: tb.thinking.clone(),
+                                signature: sig.to_string(),
+                            });
+                        }
+                    }
+                }
+            } else if !msg.thinking.is_empty() {
+                if let Some(sig) = msg.thinking_signature.as_deref().filter(|s| !s.is_empty()) {
+                    blocks.push(ContentBlock::Thinking {
+                        thinking: msg.thinking.clone(),
+                        signature: sig.to_string(),
+                    });
+                }
+            }
+            if !msg.text.trim().is_empty() {
+                blocks.push(ContentBlock::Text {
+                    text: msg.text.clone(),
+                });
+            }
+            let mut completed_tools = Vec::new();
+            for (ti, tc) in msg.tool_calls.iter().enumerate() {
+                if !matches!(
+                    tc.status,
+                    ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+                ) {
+                    continue;
+                }
+                let tool_input = if tc.input.is_object() {
+                    tc.input.clone()
+                } else {
+                    json!({})
+                };
+                blocks.push(ContentBlock::ToolUse {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    input: tool_input,
+                    thought_signature: tc.thought_signature.clone(),
+                });
+                let keep_img = latest_img_loc == Some((mi, ti));
+                let mut content: Vec<J> = tc
+                    .result_content
+                    .iter()
+                    .filter_map(|b| sanitize_tool_result_block(b, keep_img))
+                    .collect();
+                if content.is_empty() {
+                    let fallback = if tc.output_preview.trim().is_empty() {
+                        "[Tool completed]".to_string()
+                    } else {
+                        tc.output_preview.clone()
+                    };
+                    content.push(json!({ "type": "text", "text": fallback }));
+                }
+                completed_tools.push(ContentBlock::ToolResult {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    content,
+                    is_error: Some(tc.is_error || tc.status == ToolCallStatus::Denied),
+                });
+            }
+            if !blocks.is_empty() {
+                if out.last().is_some_and(|prev| prev.role == "assistant") {
+                    let prev = out.last_mut().unwrap();
+                    prev.content.extend(blocks);
+                    if prev.reasoning_echo.is_none() {
+                        prev.reasoning_echo = msg.reasoning_echo.clone();
+                    }
+                } else {
+                    out.push(ResponsesInputMessage {
+                        role: "assistant".into(),
+                        content: blocks,
+                        reasoning_echo: msg.reasoning_echo.clone(),
+                    });
+                }
+            }
+            if !completed_tools.is_empty() {
+                if out.last().is_some_and(|prev| prev.role == "user") {
+                    out.last_mut().unwrap().content.extend(completed_tools);
+                } else {
+                    out.push(ResponsesInputMessage {
+                        role: "user".into(),
+                        content: completed_tools,
+                        reasoning_echo: None,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Serialize, Deserialize)]
@@ -417,6 +531,10 @@ enum WorkerEvt {
         request_id: String,
         event: StreamEvent,
     },
+    CustomTurn {
+        request_id: String,
+        event: TurnEvent,
+    },
     TurnSendError {
         request_id: String,
         message: String,
@@ -440,6 +558,28 @@ enum WorkerEvt {
     },
 }
 
+use byok::TurnEvent;
+
+#[derive(Clone, Debug)]
+pub enum CompactionEvt {
+    Progress(String),
+    Completed(CompactMarker),
+    Failed(String),
+    Canceled,
+}
+
+pub struct ActiveCompaction {
+    pub request_id: String,
+    pub thread_id: String,
+    pub progress_label: String,
+    pub started: Instant,
+    pub last_progress: Instant,
+    pub is_auto: bool,
+    pub dispatch_after: Option<(bool, u8)>,
+    pub cancel: Arc<AtomicBool>,
+    pub rx: Receiver<CompactionEvt>,
+}
+
 struct WorkerHandle {
     account_id: u64,
     tx: Sender<WorkerCmd>,
@@ -458,6 +598,7 @@ struct ActiveStream {
     cur_tool_idx: HashMap<usize, usize>,
     cur_tool_json: HashMap<usize, String>,
     stop_reason: Option<String>,
+    incomplete_reason: Option<String>,
     turn_input_tokens: Option<u64>,
     turn_output_tokens: Option<u64>,
     turn_cache_read_tokens: Option<u64>,
@@ -497,8 +638,9 @@ enum ActiveToolKind {
 }
 
 type ModelsFetchMsg = (AssistantProvider, String, Result<Vec<ModelOption>, String>);
+type ProviderModelsFetchMsg = (String, String, Result<Vec<ModelConfig>, String>);
 
-/// Editor-owned state for the native Roblox + BYOK AI Assistant panel.
+/// Editor-owned state for the native Roblox + BYOK + Custom AI Assistant panel.
 pub struct Assistant {
     loaded: bool,
     pub threads: Vec<Thread>,
@@ -506,15 +648,28 @@ pub struct Assistant {
     pub mode: AssistantMode,
     pub auto_approve: bool,
     pub byok: ByokConfig,
+    pub appearance: AssistantAppearanceConfig,
     pub settings_open: bool,
+    pub hub_tab: HubTab,
+    pub hub_draft: HubUiDraft,
+    pub oauth: oauth::OAuthUiState,
+    pub summary_modal: Option<CompactMarker>,
+    pub compaction: Option<ActiveCompaction>,
+    pub compaction_notice: Option<(String, bool)>,
+    pub incomplete_notice: Option<String>,
     pub models: HashMap<AssistantProvider, Vec<ModelOption>>,
     pub models_loading: HashSet<AssistantProvider>,
     pub models_error: HashMap<AssistantProvider, String>,
+    pub provider_models_loading: HashSet<String>,
+    pub provider_models_error: HashMap<String, String>,
     pub model_filter: String,
     models_fingerprint: HashMap<AssistantProvider, String>,
+    provider_models_fp: HashMap<String, String>,
     models_dirty_since: Option<Instant>,
     models_tx: Option<Sender<ModelsFetchMsg>>,
     models_rx: Option<Receiver<ModelsFetchMsg>>,
+    provider_models_tx: Option<Sender<ProviderModelsFetchMsg>>,
+    provider_models_rx: Option<Receiver<ProviderModelsFetchMsg>>,
     pub input: String,
     pub conn_state: ConnState,
     pub quota: Option<QuotaSummary>,
@@ -530,6 +685,8 @@ pub struct Assistant {
     active_tool: Option<ActiveToolOp>,
     pending_turn_after_tools: Option<(String, usize)>,
     pub(crate) pending_retry: Option<PendingRetry>,
+    pending_overflow_retry: bool,
+    compacted_in_current_loop: bool,
     last_quota_fetch: Option<Instant>,
 }
 
@@ -544,15 +701,28 @@ impl Default for Assistant {
             mode: AssistantMode::Agent,
             auto_approve: false,
             byok: ByokConfig::default(),
+            appearance: AssistantAppearanceConfig::default(),
             settings_open: false,
+            hub_tab: HubTab::Model,
+            hub_draft: HubUiDraft::default(),
+            oauth: oauth::OAuthUiState::default(),
+            summary_modal: None,
+            compaction: None,
+            compaction_notice: None,
+            incomplete_notice: None,
             models: HashMap::new(),
             models_loading: HashSet::new(),
             models_error: HashMap::new(),
+            provider_models_loading: HashSet::new(),
+            provider_models_error: HashMap::new(),
             model_filter: String::new(),
             models_fingerprint: HashMap::new(),
+            provider_models_fp: HashMap::new(),
             models_dirty_since: None,
             models_tx: None,
             models_rx: None,
+            provider_models_tx: None,
+            provider_models_rx: None,
             input: String::new(),
             conn_state: ConnState::SignedOut,
             quota: None,
@@ -568,6 +738,8 @@ impl Default for Assistant {
             active_tool: None,
             pending_turn_after_tools: None,
             pending_retry: None,
+            pending_overflow_retry: false,
+            compacted_in_current_loop: false,
             last_quota_fetch: None,
         }
     }
@@ -576,6 +748,7 @@ impl Default for Assistant {
 impl Assistant {
     pub fn is_busy(&self) -> bool {
         self.stream.is_some()
+            || self.compaction.is_some()
             || self.active_tool.is_some()
             || self.pending_retry.is_some()
             || self.pending_turn_after_tools.is_some()
@@ -592,13 +765,16 @@ impl Assistant {
 
     pub fn new_thread(&mut self) {
         self.cancel_active();
-        let t = Thread::new(self.mode);
+        let mut t = Thread::new(self.mode);
+        t.thinking_override = Some(self.byok.default_thinking);
         self.active_thread_id = t.id.clone();
         self.threads.insert(0, t);
         if self.threads.len() > MAX_SAVED_THREADS {
             self.threads.truncate(MAX_SAVED_THREADS);
         }
         self.last_error = None;
+        self.incomplete_notice = None;
+        self.compaction_notice = None;
         self.save_store();
     }
 
@@ -611,6 +787,7 @@ impl Assistant {
             self.active_thread_id = t.id.clone();
             self.mode = t.mode;
             self.last_error = None;
+            self.incomplete_notice = None;
             self.scroll_to_bottom = true;
         }
     }
@@ -639,12 +816,15 @@ impl Assistant {
     }
 
     pub fn refresh_all_configured_models(&mut self, force: bool) {
-        for prov in [
-            AssistantProvider::Anthropic,
-            AssistantProvider::OpenAI,
-            AssistantProvider::Gemini,
-        ] {
-            self.refresh_provider_models(prov, force);
+        let ids: Vec<String> = self
+            .byok
+            .providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.clone())
+            .collect();
+        for pid in ids {
+            self.refresh_custom_provider_models(&pid, force);
         }
     }
 
@@ -652,40 +832,58 @@ impl Assistant {
         if !provider.is_byok() {
             return;
         }
-        if !self.byok.has_credentials_for(provider) {
-            self.models.remove(&provider);
-            self.models_error.remove(&provider);
-            self.models_loading.remove(&provider);
-            self.models_fingerprint.remove(&provider);
+        self.refresh_custom_provider_models(provider.builtin_id(), force);
+    }
+
+    pub fn refresh_custom_provider_models(&mut self, provider_id: &str, force: bool) {
+        let Some(provider_cfg) = self.byok.find_provider(provider_id).cloned() else {
+            return;
+        };
+        let oauth_signed_in = oauth::load_openai_session().is_some();
+        if !provider_cfg.has_credentials(oauth_signed_in) {
+            self.provider_models_error.remove(provider_id);
+            self.provider_models_loading.remove(provider_id);
+            self.provider_models_fp.remove(provider_id);
+            if let Some(leg) = legacy_provider_for_id(provider_id) {
+                self.models.remove(&leg);
+                self.models_error.remove(&leg);
+                self.models_loading.remove(&leg);
+                self.models_fingerprint.remove(&leg);
+            }
             return;
         }
-        let fp = self.byok.credential_fingerprint(provider);
+        let fp = self.byok.credential_fingerprint_for(provider_id);
         if !force
-            && self.models_fingerprint.get(&provider).map(String::as_str) == Some(fp.as_str())
+            && self.provider_models_fp.get(provider_id).map(String::as_str) == Some(fp.as_str())
         {
             return;
         }
-        if self.models_tx.is_none() {
-            let (tx, rx) = mpsc::channel::<ModelsFetchMsg>();
-            self.models_tx = Some(tx);
-            self.models_rx = Some(rx);
+        if self.provider_models_tx.is_none() {
+            let (tx, rx) = mpsc::channel::<ProviderModelsFetchMsg>();
+            self.provider_models_tx = Some(tx);
+            self.provider_models_rx = Some(rx);
         }
-        let Some(tx) = self.models_tx.clone() else {
+        let Some(tx) = self.provider_models_tx.clone() else {
             return;
         };
-        self.models_fingerprint.insert(provider, fp.clone());
-        self.models_loading.insert(provider);
-        self.models_error.remove(&provider);
+        let pid = provider_id.to_string();
+        self.provider_models_fp.insert(pid.clone(), fp.clone());
+        self.provider_models_loading.insert(pid.clone());
+        self.provider_models_error.remove(&pid);
+        if let Some(leg) = legacy_provider_for_id(&pid) {
+            self.models_loading.insert(leg);
+            self.models_error.remove(&leg);
+            self.models_fingerprint.insert(leg, fp.clone());
+        }
 
-        let cfg = self.byok.clone();
         let ctx_opt = self.egui_ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = std::thread::Builder::new()
-                .name(format!("rustudio-models-{}", provider.label()))
+                .name(format!("rustudio-models-{pid}"))
                 .spawn(move || {
-                    let res = byok::fetch_models_native(&cfg, provider);
-                    let _ = tx.send((provider, fp, res));
+                    let res = byok::fetch_provider_models_native(&provider_cfg, None);
+                    let _ = tx.send((pid, fp, res));
                     if let Some(c) = &ctx_opt {
                         c.request_repaint();
                     }
@@ -694,8 +892,8 @@ impl Assistant {
         #[cfg(target_arch = "wasm32")]
         {
             wasm_bindgen_futures::spawn_local(async move {
-                let res = byok::fetch_models_web(&cfg, provider).await;
-                let _ = tx.send((provider, fp, res));
+                let res = byok::fetch_provider_models_web(&provider_cfg, None).await;
+                let _ = tx.send((pid, fp, res));
                 if let Some(c) = &ctx_opt {
                     c.request_repaint();
                 }
@@ -704,10 +902,66 @@ impl Assistant {
     }
 
     fn poll_model_fetches(&mut self, panel_open: bool) {
+        if let Some(rx) = &self.provider_models_rx {
+            let msgs: Vec<ProviderModelsFetchMsg> = rx.try_iter().collect();
+            for (pid, fp, res) in msgs {
+                if self.provider_models_fp.get(&pid).map(String::as_str) != Some(fp.as_str()) {
+                    continue;
+                }
+                self.provider_models_loading.remove(&pid);
+                if let Some(leg) = legacy_provider_for_id(&pid) {
+                    self.models_loading.remove(&leg);
+                }
+                match res {
+                    Ok(list) => {
+                        self.provider_models_error.remove(&pid);
+                        self.byok.merge_discovered_models(&pid, list.clone());
+                        let mut changed = false;
+                        if let Some(p) = self.byok.find_provider(&pid) {
+                            if !p.default_model_id.is_empty()
+                                && self.byok.effective_active_provider_id() == Some(pid.as_str())
+                                && self
+                                    .byok
+                                    .active_model_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .unwrap_or("")
+                                    .is_empty()
+                            {
+                                let dm = p.default_model_id.clone();
+                                self.byok.select_active(Some(&pid), Some(&dm));
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.byok.save();
+                        }
+                        if let Some(leg) = legacy_provider_for_id(&pid) {
+                            let opts: Vec<ModelOption> = list
+                                .iter()
+                                .map(|m| ModelOption {
+                                    id: m.id.clone(),
+                                    display_name: m.display_name.clone(),
+                                    context_window: Some(u64::from(m.context_window)),
+                                })
+                                .collect();
+                            self.models_error.remove(&leg);
+                            self.models.insert(leg, opts);
+                        }
+                    }
+                    Err(e) => {
+                        self.provider_models_error.insert(pid.clone(), e.clone());
+                        if let Some(leg) = legacy_provider_for_id(&pid) {
+                            self.models_error.insert(leg, e);
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(rx) = &self.models_rx {
             let msgs: Vec<ModelsFetchMsg> = rx.try_iter().collect();
             for (prov, fp, res) in msgs {
-                // Ignore stale responses if the key changed while in flight.
                 if self.byok.credential_fingerprint(prov) != fp {
                     continue;
                 }
@@ -737,7 +991,6 @@ impl Assistant {
                 self.refresh_all_configured_models(false);
             }
         } else if panel_open {
-            // Auto-fetch once on open for any provider whose credentials haven't been queried yet.
             self.refresh_all_configured_models(false);
         }
     }
@@ -756,6 +1009,7 @@ impl Assistant {
             self.mode = self.threads[0].mode;
         }
         self.last_error = None;
+        self.incomplete_notice = None;
         self.save_store();
     }
 
@@ -765,6 +1019,11 @@ impl Assistant {
         }
         self.byok_rx = None;
         self.pending_retry = None;
+        self.pending_overflow_retry = false;
+        self.compacted_in_current_loop = false;
+        if let Some(c) = self.compaction.take() {
+            c.cancel.store(true, Ordering::Relaxed);
+        }
         let cancelled_stream = self.stream.take();
         if let Some(st) = &cancelled_stream {
             if let Some(w) = &self.worker {
@@ -775,8 +1034,6 @@ impl Assistant {
         }
         self.active_tool = None;
         self.pending_turn_after_tools = None;
-        // If we cancelled mid-stream, drop half-streamed tool calls on the active
-        // assistant message rather than marking incomplete tool JSON as Denied.
         if let Some(st) = cancelled_stream {
             if let Some(t) = self.threads.iter_mut().find(|t| t.id == st.thread_id) {
                 cleanup_failed_assistant_turn(t, st.msg_index);
@@ -800,12 +1057,17 @@ impl Assistant {
         dirs::data_local_dir().map(|d| d.join("rustudio").join("assistant_threads.json"))
     }
 
+    pub fn ensure_loaded(&mut self) {
+        self.load_store();
+    }
+
     fn load_store(&mut self) {
         if self.loaded {
             return;
         }
         self.loaded = true;
         self.byok = ByokConfig::load();
+        self.appearance = AssistantAppearanceConfig::load();
         let raw_opt: Option<String> = {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -821,7 +1083,6 @@ impl Assistant {
         if store.threads.is_empty() {
             return;
         }
-        // Clean up any unfinished tool states from a prior crash/close.
         for t in &mut store.threads {
             for m in &mut t.messages {
                 for tc in &mut m.tool_calls {
@@ -851,7 +1112,6 @@ impl Assistant {
     }
 
     fn save_store(&self) {
-        // Strip raw base64 image payloads before persisting to disk / localStorage.
         let mut threads: Vec<Thread> = self
             .threads
             .iter()
@@ -867,7 +1127,7 @@ impl Assistant {
             }
         }
         let store = SavedStore {
-            version: 1,
+            version: 2,
             auto_approve: self.auto_approve,
             active_thread: Some(self.active_thread_id.clone()),
             threads,
@@ -889,6 +1149,15 @@ impl Assistant {
     }
 }
 
+fn legacy_provider_for_id(id: &str) -> Option<AssistantProvider> {
+    match id {
+        "anthropic" => Some(AssistantProvider::Anthropic),
+        "openai" => Some(AssistantProvider::OpenAI),
+        "gemini" => Some(AssistantProvider::Gemini),
+        _ => None,
+    }
+}
+
 impl Editor {
     /// Opens the AI Assistant panel and optionally pre-fills & sends a prompt.
     pub fn open_assistant_with_prompt(&mut self, prompt: Option<String>) {
@@ -902,54 +1171,72 @@ impl Editor {
 
     /// Computes live context window occupancy for the active thread and model.
     pub fn assistant_context_snapshot(&self) -> ContextSnapshot {
-        let prov = self.assistant.byok.provider;
-        let active_model = self.assistant.byok.active_model();
-        let model_label = if prov.is_byok() {
-            if active_model.is_empty() {
-                prov.label().to_string()
+        let thread_opt = self.assistant.active_thread();
+        let resolved = self.assistant.byok.resolve_provider_and_model(
+            thread_opt.and_then(|t| t.provider_id.as_deref()),
+            thread_opt.and_then(|t| t.model_id.as_deref()),
+        );
+        let (model_label, model_id_for_cal, raw_window, is_custom_or_byok, include_reasoning) =
+            if let Some((ref p, ref mid)) = resolved {
+                let lbl = if mid.trim().is_empty() {
+                    p.effective_display_name().to_string()
+                } else {
+                    mid.clone()
+                };
+                let mc = p.effective_model_config(mid);
+                let caps = p.thinking_capabilities(mid);
+                let req_thinking = thread_opt
+                    .map(|t| t.effective_thinking_level(self.assistant.byok.default_thinking))
+                    .unwrap_or(self.assistant.byok.default_thinking);
+                let inc_reason = thinking::resolve_thinking_level(req_thinking, &caps)
+                    .is_some_and(ThinkingLevel::is_active);
+                (lbl, mid.clone(), mc.context_window, true, inc_reason)
             } else {
-                active_model.to_string()
-            }
-        } else {
-            "Roblox Assistant".to_string()
-        };
+                ("Roblox Assistant".to_string(), "auto".to_string(), 128_000, false, false)
+            };
 
-        let discovered_window = if prov.is_byok() && !active_model.is_empty() {
-            self.assistant
-                .models
-                .get(&prov)
-                .and_then(|list| list.iter().find(|m| m.id == active_model))
-                .and_then(|m| m.context_window)
-        } else {
-            None
-        };
-        let max_tokens =
-            discovered_window.unwrap_or_else(|| byok::known_context_window(prov, active_model));
+        let (eff_window, effective_cap_override) = self
+            .assistant
+            .byok
+            .compaction
+            .effective_window(raw_window);
+        let max_tokens = u64::from(eff_window.max(1));
+        let policy = ContextPolicy::for_window(
+            eff_window,
+            &self.assistant.byok.compaction,
+            effective_cap_override,
+        );
+        let compact_threshold_tokens = u64::from(policy.compact_threshold);
+        let auto_compact_enabled = self.assistant.byok.compaction.auto_compact_enabled;
 
-        let base_overhead: u64 = if prov.is_byok() {
+        let base_overhead: u32 = if is_custom_or_byok {
             if self.assistant.mode == AssistantMode::Plan {
-                2_200
+                2_400
             } else {
-                5_200
+                5_400
             }
         } else {
             3_000
         };
-        let draft_est = (self.assistant.input.len() as u64 + 3) / 4;
+        let draft_est = compaction::estimate_wire_tokens(&self.assistant.input);
 
-        let Some(thread) = self.assistant.active_thread() else {
+        let Some(thread) = thread_opt else {
+            let d64 = u64::from(draft_est);
             return ContextSnapshot {
-                used_tokens: draft_est,
+                used_tokens: d64,
                 max_tokens,
-                fraction: (draft_est as f32 / max_tokens.max(1) as f32).clamp(0.0, 1.0),
+                fraction: (d64 as f32 / max_tokens as f32).clamp(0.0, 1.0),
                 exact: false,
                 last_input: None,
                 last_output: None,
                 cache_read: None,
                 session_total: 0,
                 system_and_tools_est: 0,
-                conversation_est: draft_est,
+                conversation_est: d64,
                 model_label,
+                effective_cap_override,
+                compact_threshold_tokens,
+                auto_compact_enabled,
             };
         };
 
@@ -957,26 +1244,45 @@ impl Editor {
             if let Some(last_in) = thread.usage.last_input_tokens {
                 let last_out = thread.usage.last_output_tokens.unwrap_or(0);
                 let delta_msgs = if thread.messages.len() > thread.usage.last_usage_msg_count {
-                    thread.estimate_conversation_tokens(thread.usage.last_usage_msg_count)
+                    let delta_slice = &thread.messages[thread.usage.last_usage_msg_count..];
+                    let api_delta = convert_chat_slice_to_api(delta_slice, true);
+                    let raw_delta = compaction::estimate_api_messages_tokens(&api_delta, include_reasoning);
+                    u64::from(thread.calibration.calibrated(raw_delta, &model_id_for_cal))
                 } else {
                     0
                 };
-                let used = last_in.saturating_add(last_out).saturating_add(delta_msgs).saturating_add(draft_est);
-                let sys = base_overhead.min(used);
+                let used = last_in
+                    .saturating_add(last_out)
+                    .saturating_add(delta_msgs)
+                    .saturating_add(u64::from(draft_est));
+                let sys = u64::from(base_overhead).min(used);
                 (used, true, sys, used.saturating_sub(sys))
             } else {
-                let conv = thread.estimate_conversation_tokens(0).saturating_add(draft_est);
-                if thread.messages.is_empty() && draft_est == 0 {
+                let eff_msgs = thread.effective_api_messages(true);
+                let conv_raw = compaction::estimate_api_messages_tokens(&eff_msgs, include_reasoning)
+                    .saturating_add(draft_est);
+                if eff_msgs.is_empty() && draft_est == 0 {
                     (0, false, 0, 0)
                 } else {
-                    (base_overhead.saturating_add(conv), false, base_overhead, conv)
+                    let cal_total = thread.calibration.calibrated(
+                        base_overhead.saturating_add(conv_raw),
+                        &model_id_for_cal,
+                    );
+                    let cal_conv = thread.calibration.calibrated(conv_raw, &model_id_for_cal);
+                    let cal_sys = cal_total.saturating_sub(cal_conv);
+                    (
+                        u64::from(cal_total),
+                        false,
+                        u64::from(cal_sys),
+                        u64::from(cal_conv),
+                    )
                 }
             };
 
         ContextSnapshot {
             used_tokens,
             max_tokens,
-            fraction: (used_tokens as f32 / max_tokens.max(1) as f32).clamp(0.0, 1.0),
+            fraction: (used_tokens as f32 / max_tokens as f32).clamp(0.0, 1.0),
             exact,
             last_input: thread.usage.last_input_tokens,
             last_output: thread.usage.last_output_tokens,
@@ -985,17 +1291,21 @@ impl Editor {
             system_and_tools_est,
             conversation_est,
             model_label,
+            effective_cap_override,
+            compact_threshold_tokens,
+            auto_compact_enabled,
         }
     }
 
     /// Frame tick: syncs Roblox account session with the Assistant worker,
-    /// drains streamed events (Roblox + BYOK), and steps pending tool executions.
+    /// drains streamed events (Roblox + BYOK), polls OAuth + compaction, and steps tools.
     pub fn assistant_tick(&mut self, ctx: &egui::Context) {
         self.assistant.load_store();
         self.assistant.egui_ctx = Some(ctx.clone());
 
         let panel_open = self.ui.panels_open.contains("AI Assistant")
-            || self.mobile_ui.open_drawer == Some(crate::mobile_ui::MobileDrawer::Assistant);
+            || self.mobile_ui.open_drawer == Some(crate::mobile_ui::MobileDrawer::Assistant)
+            || self.start.visible;
         let signed_in_id = self.game.account.active_id();
 
         // Sync Roblox worker lifecycle with signed-in account.
@@ -1004,7 +1314,7 @@ impl Editor {
                 if let Some(w) = self.assistant.worker.take() {
                     let _ = w.tx.send(WorkerCmd::Shutdown);
                 }
-                if !self.assistant.byok.provider.is_byok() {
+                if self.assistant.byok.is_roblox_active() {
                     self.assistant.cancel_active();
                 }
                 self.assistant.conn_state = ConnState::SignedOut;
@@ -1017,7 +1327,7 @@ impl Editor {
                 if let Some(w) = self.assistant.worker.take() {
                     let _ = w.tx.send(WorkerCmd::Shutdown);
                 }
-                if !self.assistant.byok.provider.is_byok() {
+                if self.assistant.byok.is_roblox_active() {
                     self.assistant.cancel_active();
                 }
                 self.assistant.quota = None;
@@ -1044,8 +1354,13 @@ impl Editor {
             }
         }
 
-        // Poll dynamic BYOK `/models` discovery.
+        // Poll dynamic BYOK / custom provider `/models` discovery and OAuth flow.
         self.assistant.poll_model_fetches(panel_open);
+        if let Some(evt) = self.assistant.oauth.poll() {
+            if matches!(evt, oauth::OAuthUiProgress::Success(_)) {
+                self.assistant.refresh_custom_provider_models("openai_chatgpt_oauth", true);
+            }
+        }
 
         // Drain Roblox worker events.
         let events: Vec<WorkerEvt> = self
@@ -1058,7 +1373,7 @@ impl Editor {
             self.assistant_handle_worker_evt(evt);
         }
 
-        // Drain BYOK streaming events.
+        // Drain BYOK / Custom Provider streaming events.
         let byok_events: Vec<WorkerEvt> = self
             .assistant
             .byok_rx
@@ -1068,6 +1383,9 @@ impl Editor {
         for evt in byok_events {
             self.assistant_handle_worker_evt(evt);
         }
+
+        // Poll background compaction + enforce 120s stall / 900s overall watchdogs.
+        self.assistant_poll_compaction();
 
         // Detect stalled stream (no frames for 120s).
         if self
@@ -1091,6 +1409,7 @@ impl Editor {
             if let Some(retry) = self.assistant.pending_retry.take() {
                 if self.assistant.active_thread_id == retry.thread_id
                     && self.assistant.stream.is_none()
+                    && self.assistant.compaction.is_none()
                     && self.assistant.active_tool.is_none()
                 {
                     self.assistant_dispatch_turn_with_retry(retry.first_message, retry.attempt);
@@ -1104,9 +1423,11 @@ impl Editor {
         // Advance queued tool calls or fire follow-up conversation turn.
         self.assistant_advance_tool_queue();
 
-        // Keep redrawing smoothly while streaming, running tools, or discovering models.
+        // Keep redrawing smoothly while streaming, compacting, authenticating, or discovering models.
         if self.assistant.is_busy()
+            || self.assistant.oauth.in_progress
             || !self.assistant.models_loading.is_empty()
+            || !self.assistant.provider_models_loading.is_empty()
             || self.assistant.models_dirty_since.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(32));
@@ -1153,18 +1474,52 @@ impl Editor {
         if text.is_empty() {
             return;
         }
-        if self.assistant.byok.provider.is_byok() {
-            let prov = self.assistant.byok.provider;
-            if !self.assistant.byok.has_credentials_for(prov) {
-                self.assistant.settings_open = true;
-                self.assistant.last_error = Some(format!(
-                    "Add your {} API key in API keys to send messages.",
-                    prov.display_name()
-                ));
+        // Intercept `/compact [focus]` slash command before dispatching a normal turn.
+        let lower = text.to_ascii_lowercase();
+        if lower == "/compact" || lower.starts_with("/compact ") {
+            let focus_slice = text["/compact".len()..].trim();
+            let focus = (!focus_slice.is_empty()).then(|| focus_slice.to_string());
+            if self.assistant.is_busy() || self.assistant.compaction.is_some() {
+                self.assistant.last_error = Some(
+                    "Wait for the current response or compaction to finish before running /compact."
+                        .into(),
+                );
                 return;
             }
-            if self.assistant.byok.active_model().is_empty() {
-                self.assistant.refresh_all_configured_models(false);
+            self.assistant_trigger_manual_compact(focus);
+            return;
+        }
+        let (t_prov, t_model) = self
+            .assistant
+            .active_thread()
+            .map(|t| (t.provider_id.clone(), t.model_id.clone()))
+            .unwrap_or((None, None));
+        let resolved = self
+            .assistant
+            .byok
+            .resolve_provider_and_model(t_prov.as_deref(), t_model.as_deref());
+        let oauth_signed_in = oauth::load_openai_session().is_some();
+
+        if let Some((ref p_cfg, ref model_id)) = resolved {
+            if !p_cfg.has_credentials(oauth_signed_in) {
+                self.assistant.settings_open = true;
+                if p_cfg.auth_method == providers::AuthMethod::OpenAiChatGptOAuth {
+                    self.assistant.hub_tab = HubTab::Accounts;
+                    self.assistant.last_error = Some(
+                        "Sign in with ChatGPT OAuth under AI Hub -> Accounts to use OpenAI Codex (never falls back to paid API billing)."
+                            .into(),
+                    );
+                } else {
+                    self.assistant.hub_tab = HubTab::Providers;
+                    self.assistant.last_error = Some(format!(
+                        "Add your {} API key in AI Hub -> Providers before sending messages.",
+                        p_cfg.effective_display_name()
+                    ));
+                }
+                return;
+            }
+            if model_id.trim().is_empty() {
+                self.assistant.refresh_custom_provider_models(&p_cfg.id, false);
                 self.assistant.last_error = Some(
                     "Pick a model from the model selector (models may still be loading).".into(),
                 );
@@ -1172,13 +1527,16 @@ impl Editor {
             }
         } else if self.game.account.active_id().is_none() {
             self.assistant.last_error = Some(
-                "Sign in to your Roblox account (or configure your own API key in the model menu) to use AI Assistant."
+                "Sign in to your Roblox account (or configure a provider in AI Hub) to use AI Assistant."
                     .into(),
             );
             return;
         }
         self.assistant.cancel_active();
         self.assistant.last_error = None;
+        self.assistant.incomplete_notice = None;
+        self.assistant.compaction_notice = None;
+        self.assistant.compacted_in_current_loop = false;
 
         let context_note = tools::build_studio_context_reminder(self);
         let now = now_ms();
@@ -1207,6 +1565,7 @@ impl Editor {
                 model_name: None,
                 context_note: Some(context_note),
                 thinking_expanded: false,
+                reasoning_echo: None,
             });
         }
         self.assistant.scroll_to_bottom = true;
@@ -1220,6 +1579,7 @@ impl Editor {
             return;
         }
         self.assistant.last_error = None;
+        self.assistant.incomplete_notice = None;
         self.assistant.pending_retry = None;
 
         let first_message = {
@@ -1254,45 +1614,574 @@ impl Editor {
         self.assistant_dispatch_turn_with_retry(first_message, 0);
     }
 
+    /// Starts a manual context compaction on the active thread.
+    pub fn assistant_trigger_manual_compact(&mut self, focus: Option<String>) {
+        if self.assistant.is_busy() || self.assistant.compaction.is_some() {
+            return;
+        }
+        self.assistant.last_error = None;
+        self.assistant_try_start_compaction(false, focus, None, None);
+    }
+
+    /// Manually compacts history up through and including the specified message ID.
+    pub fn assistant_compact_before_msg(&mut self, msg_id: &str, focus: Option<String>) {
+        if self.assistant.is_busy() || self.assistant.compaction.is_some() {
+            return;
+        }
+        self.assistant.last_error = None;
+        self.assistant_try_start_compaction(false, focus, Some(msg_id), None);
+    }
+
+    /// Reverts the most recent compaction marker in the active thread, restoring prior history.
+    pub fn assistant_revert_last_compact(&mut self) {
+        if self.assistant.is_busy() || self.assistant.compaction.is_some() {
+            return;
+        }
+        let Some(thread) = self.assistant.active_thread_mut() else {
+            return;
+        };
+        if thread.compact_markers.pop().is_some() {
+            thread.updated_ms = now_ms();
+            thread.usage.last_input_tokens = None;
+            thread.usage.last_output_tokens = None;
+            thread.usage.last_usage_msg_count = 0;
+            thread.calibration.sent_past_extrapolated_limit = false;
+            self.assistant.last_error = None;
+            self.assistant.compaction_notice = Some(("Reverted last compaction.".into(), false));
+            self.assistant.save_store();
+        }
+    }
+
+    /// Cancels an in-flight context compaction without altering stored conversation history.
+    pub fn assistant_cancel_compaction(&mut self) {
+        if let Some(active) = self.assistant.compaction.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            self.assistant.compaction_notice = Some(("Compaction cancelled.".into(), false));
+            let _ = active.dispatch_after;
+        }
+    }
+
+    /// Polls any active background compaction job for progress, completion, timeout, or errors.
+    pub fn assistant_poll_compaction(&mut self) {
+        let Some(active) = self.assistant.compaction.as_mut() else {
+            return;
+        };
+        let elapsed_total = active.started.elapsed().as_secs();
+        let elapsed_stall = active.last_progress.elapsed().as_secs();
+        if elapsed_total >= compaction::COMPACT_OVERALL_TIMEOUT_SECS
+            || elapsed_stall >= compaction::COMPACT_STALL_TIMEOUT_SECS
+        {
+            let active = self.assistant.compaction.take().expect("checked");
+            active.cancel.store(true, Ordering::Relaxed);
+            if !active.is_auto {
+                self.assistant.last_error = Some(
+                    "Compaction timed out before completing; conversation history was preserved."
+                        .into(),
+                );
+                self.assistant.compaction_notice = Some(("Compaction timed out.".into(), true));
+            } else {
+                self.assistant.compaction_notice = Some((
+                    "Auto-compaction timed out; continuing with trimmed history.".into(),
+                    true,
+                ));
+                if let Some((first_message, retry_attempt)) = active.dispatch_after {
+                    self.assistant_dispatch_turn_with_retry(first_message, retry_attempt);
+                }
+            }
+            return;
+        }
+
+        let mut events = Vec::new();
+        while let Ok(ev) = active.rx.try_recv() {
+            active.last_progress = Instant::now();
+            events.push(ev);
+        }
+
+        for ev in events {
+            match ev {
+                CompactionEvt::Progress(msg) => {
+                    if let Some(a) = self.assistant.compaction.as_mut() {
+                        a.progress_label = msg.clone();
+                    }
+                    self.assistant.compaction_notice = Some((msg, false));
+                }
+                CompactionEvt::Completed(marker) => {
+                    let Some(active) = self.assistant.compaction.take() else {
+                        return;
+                    };
+                    let count = marker.compacted_count;
+                    let before = marker.tokens_before;
+                    let after = marker.tokens_after;
+                    if let Some(thread) = self
+                        .assistant
+                        .threads
+                        .iter_mut()
+                        .find(|t| t.id == active.thread_id)
+                    {
+                        thread.compact_markers.push(marker);
+                        thread.updated_ms = now_ms();
+                        thread.usage.last_input_tokens = None;
+                        thread.usage.last_output_tokens = None;
+                        thread.usage.last_usage_msg_count = 0;
+                        thread.calibration.sent_past_extrapolated_limit = false;
+                    }
+                    self.assistant.compacted_in_current_loop = active.is_auto;
+                    self.assistant.compaction_notice = Some((
+                        format!(
+                            "Compacted {} messages (~{} -> ~{} est. tokens).",
+                            count,
+                            ui::format_tokens(u64::from(before)),
+                            ui::format_tokens(u64::from(after))
+                        ),
+                        false,
+                    ));
+                    self.assistant.scroll_to_bottom = true;
+                    self.assistant.save_store();
+                    if let Some((first_message, retry_attempt)) = active.dispatch_after {
+                        self.assistant_dispatch_turn_with_retry(first_message, retry_attempt);
+                    }
+                    return;
+                }
+                CompactionEvt::Failed(err) => {
+                    let Some(active) = self.assistant.compaction.take() else {
+                        return;
+                    };
+                    let safe_err = secrets::redact_secrets(&err, &[]);
+                    if !active.is_auto {
+                        self.assistant.last_error = Some(format!(
+                            "Compaction failed (history preserved): {safe_err}"
+                        ));
+                        self.assistant.compaction_notice =
+                            Some((format!("Compaction failed: {safe_err}"), true));
+                    } else {
+                        self.assistant.compaction_notice = Some((
+                            format!("Auto-compaction skipped ({safe_err}); trimming older wire turns."),
+                            true,
+                        ));
+                        if let Some((first_message, retry_attempt)) = active.dispatch_after {
+                            self.assistant_dispatch_turn_with_retry(first_message, retry_attempt);
+                        }
+                    }
+                    return;
+                }
+                CompactionEvt::Canceled => {
+                    self.assistant.compaction = None;
+                    self.assistant.compaction_notice = Some(("Compaction cancelled.".into(), false));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn assistant_try_start_compaction(
+        &mut self,
+        is_auto: bool,
+        focus: Option<String>,
+        up_to_msg_id: Option<&str>,
+        dispatch_after: Option<(bool, u8)>,
+    ) -> bool {
+        if self.assistant.compaction.is_some() {
+            return false;
+        }
+        let compaction_cfg = self.assistant.byok.compaction.clone();
+        let (t_prov, t_model) = self
+            .assistant
+            .active_thread()
+            .map(|t| (t.provider_id.clone(), t.model_id.clone()))
+            .unwrap_or((None, None));
+        let resolved = self
+            .assistant
+            .byok
+            .resolve_provider_and_model(t_prov.as_deref(), t_model.as_deref());
+        let oauth_signed_in = oauth::load_openai_session().is_some();
+        let byok_target = resolved.and_then(|(p, mid)| {
+            if p.has_credentials(oauth_signed_in) && !mid.trim().is_empty() {
+                Some((p, mid))
+            } else {
+                None
+            }
+        });
+        let model_label = byok_target
+            .as_ref()
+            .map(|(_, m)| m.clone())
+            .unwrap_or_else(|| "roblox-auto".into());
+        let chunk_budget = byok_target
+            .as_ref()
+            .map(|(p, m)| p.effective_model_config(m).context_window)
+            .unwrap_or(128_000)
+            .saturating_div(2)
+            .max(24_000);
+
+        let Some(thread) = self.assistant.active_thread() else {
+            return false;
+        };
+        let thread_id = thread.id.clone();
+
+        // Start after the most recent valid compaction marker, if any.
+        let slice_start = thread
+            .active_compact_boundary_idx()
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+
+        let total_len = thread.messages.len();
+        if slice_start >= total_len {
+            if !is_auto {
+                self.assistant.last_error =
+                    Some("Conversation is already compacted up to the latest message.".into());
+            }
+            return false;
+        }
+
+        // Determine cutoff index (inclusive index in `thread.messages`).
+        let cutoff_idx = if let Some(target_id) = up_to_msg_id {
+            match thread.messages.iter().position(|m| m.id == target_id) {
+                Some(idx) if idx >= slice_start => idx,
+                _ => {
+                    if !is_auto {
+                        self.assistant.last_error =
+                            Some("Selected message is already inside an earlier compaction.".into());
+                    }
+                    return false;
+                }
+            }
+        } else {
+            // Walk backward across user turns without splitting an assistant turn's tool calls/results.
+            let tail_slice = &thread.messages[slice_start..];
+            let keep_turns = compaction_cfg.keep_recent_user_turns.max(1);
+            let mut rel_keep_start = tail_slice.len();
+            let mut found_turns = 0usize;
+            for i in (0..tail_slice.len()).rev() {
+                if tail_slice.len() - i > compaction::COMPACT_MAX_WARMUP_MESSAGES {
+                    break;
+                }
+                if tail_slice[i].role == "user" && !tail_slice[i].text.trim().is_empty() {
+                    rel_keep_start = i;
+                    found_turns += 1;
+                    if found_turns >= keep_turns {
+                        break;
+                    }
+                }
+            }
+            let abs_keep_start = slice_start + rel_keep_start;
+            if abs_keep_start <= slice_start {
+                if !is_auto {
+                    if total_len >= slice_start + 2 {
+                        total_len - 2
+                    } else {
+                        self.assistant.last_error =
+                            Some("Not enough older messages to compact yet.".into());
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            } else {
+                abs_keep_start - 1
+            }
+        };
+
+        let to_summarize = &thread.messages[slice_start..=cutoff_idx];
+        if to_summarize.is_empty() {
+            if !is_auto {
+                self.assistant.last_error = Some("No messages selected for compaction.".into());
+            }
+            return false;
+        }
+
+        let last_compacted_msg_id = thread.messages[cutoff_idx].id.clone();
+        let compacted_count = cutoff_idx - slice_start + 1;
+        // Guard against auto-compaction loops if we already compacted up to this boundary.
+        if is_auto
+            && thread
+                .active_compact_marker()
+                .is_some_and(|m| m.last_compacted_msg_id == last_compacted_msg_id)
+        {
+            return false;
+        }
+
+        let prior_summary = thread.active_compact_marker().map(|m| m.summary.clone());
+        let to_summarize_api = convert_chat_slice_to_api(to_summarize, false);
+        let tokens_before =
+            compaction::estimate_api_messages_tokens(&thread.effective_api_messages(true), false);
+
+        let now = now_ms();
+        let (tx, rx) = mpsc::channel::<CompactionEvt>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let now_inst = Instant::now();
+        let progress_label = if is_auto {
+            "Context limit approaching — compacting older history...".to_string()
+        } else {
+            "Compacting conversation history...".to_string()
+        };
+        self.assistant.compaction = Some(ActiveCompaction {
+            request_id: format!("cmp-req-{now}"),
+            thread_id,
+            progress_label: progress_label.clone(),
+            started: now_inst,
+            last_progress: now_inst,
+            is_auto,
+            dispatch_after,
+            cancel: cancel.clone(),
+            rx,
+        });
+        self.assistant.compaction_notice = Some((progress_label, false));
+
+        let ctx_opt = self.assistant.egui_ctx.clone();
+        let system_prompt = compaction::build_compaction_system_prompt();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = std::thread::Builder::new()
+                .name("rustudio-assistant-compact".into())
+                .spawn(move || {
+                    run_compaction_task_native(
+                        byok_target,
+                        system_prompt,
+                        prior_summary,
+                        to_summarize_api,
+                        focus,
+                        last_compacted_msg_id,
+                        compacted_count,
+                        model_label,
+                        tokens_before,
+                        chunk_budget,
+                        now,
+                        cancel,
+                        tx,
+                        ctx_opt,
+                    );
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            run_compaction_task_web(
+                byok_target,
+                system_prompt,
+                prior_summary,
+                to_summarize_api,
+                focus,
+                last_compacted_msg_id,
+                compacted_count,
+                model_label,
+                tokens_before,
+                chunk_budget,
+                now,
+                cancel,
+                tx,
+                ctx_opt,
+            );
+        }
+        true
+    }
+
     fn assistant_dispatch_turn(&mut self, first_message: bool) {
         self.assistant_dispatch_turn_with_retry(first_message, 0);
     }
 
     fn assistant_dispatch_turn_with_retry(&mut self, first_message: bool, retry_attempt: u8) {
-        let is_byok = self.assistant.byok.provider.is_byok();
         let now = now_ms();
         let request_id = format!("rs-req-{now}");
         let message_id = format!("rs-msg-{now}");
         let mode = self.assistant.mode;
         let has_roblox_session = self.game.account.active_id().is_some();
 
-        if is_byok {
-            let prov = self.assistant.byok.provider;
-            if !self.assistant.byok.has_credentials_for(prov) {
+        let (t_prov, t_model) = self
+            .assistant
+            .active_thread()
+            .map(|t| (t.provider_id.clone(), t.model_id.clone()))
+            .unwrap_or((None, None));
+        let resolved = self
+            .assistant
+            .byok
+            .resolve_provider_and_model(t_prov.as_deref(), t_model.as_deref());
+        let oauth_signed_in = oauth::load_openai_session().is_some();
+
+        if let Some((provider_cfg, model_id)) = resolved {
+            if !provider_cfg.has_credentials(oauth_signed_in) {
                 self.assistant.settings_open = true;
-                self.assistant.last_error = Some(format!(
-                    "Configure your {} API key first.",
-                    prov.display_name()
-                ));
+                if provider_cfg.auth_method == providers::AuthMethod::OpenAiChatGptOAuth {
+                    self.assistant.hub_tab = HubTab::Accounts;
+                    self.assistant.last_error = Some(
+                        "Sign in with ChatGPT OAuth under AI Hub -> Accounts to use OpenAI Codex (never falls back to paid API billing)."
+                            .into(),
+                    );
+                } else {
+                    self.assistant.hub_tab = HubTab::Providers;
+                    self.assistant.last_error = Some(format!(
+                        "Configure your {} API key first.",
+                        provider_cfg.effective_display_name()
+                    ));
+                }
                 return;
             }
-            if self.assistant.byok.active_model().is_empty() {
-                self.assistant.refresh_all_configured_models(false);
+            if model_id.trim().is_empty() {
+                self.assistant.refresh_custom_provider_models(&provider_cfg.id, false);
                 self.assistant.last_error = Some(
                     "Pick a model from the model selector (models may still be loading).".into(),
                 );
                 return;
             }
-            let cfg = self.assistant.byok.clone();
+
+            let legacy_key = legacy_provider_for_id(&provider_cfg.id)
+                .and_then(|lp| self.assistant.byok.effective_api_key(lp));
             let tool_defs =
                 tools::byok_tool_definitions(mode == AssistantMode::Plan, has_roblox_session);
             let system = byok::build_byok_system_prompt(mode == AssistantMode::Plan);
+            let compaction_cfg = self.assistant.byok.compaction.clone();
+            let mc = provider_cfg.effective_model_config(&model_id);
+            let caps = provider_cfg.thinking_capabilities(&model_id);
+            let (eff_window, is_user_cap) = compaction_cfg.effective_window(mc.context_window);
+            let policy = compaction::ContextPolicy::for_window(eff_window, &compaction_cfg, is_user_cap);
+
+            let (
+                thinking_level,
+                api_raw,
+                resp_raw,
+                fixed_tokens,
+                raw_total,
+                measured,
+                cal_snapshot,
+                cal_ratio,
+                sent_past_limit,
+                is_in_loop,
+            ) = {
+                let Some(thread) = self.assistant.active_thread() else {
+                    return;
+                };
+                let req_thinking =
+                    thread.effective_thinking_level(self.assistant.byok.default_thinking);
+                let eff_thinking = thinking::resolve_thinking_level(req_thinking, &caps)
+                    .unwrap_or(ThinkingLevel::Off);
+                let include_reasoning = eff_thinking.is_active();
+                let api = thread.effective_api_messages(true);
+                let resp = thread.effective_responses_messages(true);
+                let fixed = compaction::estimate_fixed_tokens(&system, &tool_defs);
+                let raw_msgs = compaction::estimate_api_messages_tokens(&api, include_reasoning);
+                let total_raw = fixed.saturating_add(raw_msgs);
+                let cal = thread.calibration.calibrated(total_raw, &model_id);
+                let ratio = thread.calibration.ratio_for(&model_id);
+                let in_loop = !first_message
+                    && thread
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == "assistant" && !m.tool_calls.is_empty());
+                (
+                    eff_thinking,
+                    api,
+                    resp,
+                    fixed,
+                    total_raw,
+                    cal,
+                    thread.calibration.clone(),
+                    ratio,
+                    thread.calibration.sent_past_extrapolated_limit,
+                    in_loop,
+                )
+            };
+
+            let include_reasoning = thinking_level.is_active();
+            let verdict = policy.check(measured, eff_window);
+            let can_auto_compact = compaction_cfg.auto_compact_enabled
+                && retry_attempt == 0
+                && !self.assistant.compacted_in_current_loop
+                && policy.manual_compact_allowed;
+
+            if is_in_loop {
+                match compaction::ContextPolicy::in_loop_step(
+                    verdict,
+                    measured,
+                    raw_total,
+                    eff_window,
+                    can_auto_compact,
+                    cal_ratio,
+                    sent_past_limit,
+                ) {
+                    compaction::InLoopStep::Compact => {
+                        if self.assistant_try_start_compaction(
+                            true,
+                            None,
+                            None,
+                            Some((first_message, retry_attempt)),
+                        ) {
+                            return;
+                        }
+                    }
+                    compaction::InLoopStep::SendUncalibratedOnce => {
+                        if let Some(t) = self.assistant.active_thread_mut() {
+                            t.calibration.sent_past_extrapolated_limit = true;
+                        }
+                    }
+                    compaction::InLoopStep::Stop => {
+                        self.assistant.last_error = Some(
+                            "Context window exhausted. Use /compact or start a new chat.".into(),
+                        );
+                        return;
+                    }
+                    compaction::InLoopStep::Proceed | compaction::InLoopStep::SendWithinWindow => {
+                    }
+                }
+            } else if verdict == compaction::CheckResult::NeedsCompact
+                && can_auto_compact
+                && self.assistant_try_start_compaction(
+                    true,
+                    None,
+                    None,
+                    Some((first_message, retry_attempt)),
+                )
+            {
+                return;
+            }
+
+            // Non-destructive outbound trim ladder when exceeding trigger watermark.
+            let responses_messages = if let Some(wm) =
+                compaction::compute_watermarks(eff_window, fixed_tokens, mc.max_output_tokens)
+            {
+                if measured > wm.trigger {
+                    let trimmed = compaction::trim_outbound_messages(
+                        &api_raw,
+                        fixed_tokens,
+                        &model_id,
+                        &cal_snapshot,
+                        wm.target,
+                        2,
+                        true,
+                        include_reasoning,
+                    );
+                    if trimmed.len() == resp_raw.len()
+                        && trimmed
+                            .iter()
+                            .zip(resp_raw.iter())
+                            .all(|(a, b)| a.role == b.role)
+                    {
+                        trimmed
+                            .into_iter()
+                            .zip(resp_raw.into_iter())
+                            .map(|(a, orig)| responses::ResponsesInputMessage {
+                                role: a.role,
+                                content: a.content,
+                                reasoning_echo: orig.reasoning_echo,
+                            })
+                            .collect()
+                    } else {
+                        trimmed
+                            .iter()
+                            .map(responses::ResponsesInputMessage::from)
+                            .collect()
+                    }
+                } else {
+                    resp_raw
+                }
+            } else {
+                resp_raw
+            };
 
             let Some(thread) = self.assistant.active_thread_mut() else {
                 return;
             };
             let thread_id = thread.id.clone();
-            let api_messages = thread.to_api_messages(true);
+            thread
+                .calibration
+                .record_dispatch(&model_id, eff_window, raw_total);
 
             let msg_index = thread.messages.len();
             thread.messages.push(ChatMessage {
@@ -1303,9 +2192,10 @@ impl Editor {
                 thinking_signature: None,
                 thinking_blocks: Vec::new(),
                 tool_calls: Vec::new(),
-                model_name: Some(cfg.active_model().to_string()),
+                model_name: Some(model_id.clone()),
                 context_note: None,
                 thinking_expanded: false,
+                reasoning_echo: None,
             });
             thread.updated_ms = now;
 
@@ -1324,6 +2214,7 @@ impl Editor {
                 cur_tool_idx: HashMap::new(),
                 cur_tool_json: HashMap::new(),
                 stop_reason: None,
+                incomplete_reason: None,
                 turn_input_tokens: None,
                 turn_output_tokens: None,
                 turn_cache_read_tokens: None,
@@ -1337,14 +2228,17 @@ impl Editor {
                     .name("rustudio-assistant-byok".into())
                     .spawn(move || {
                         let req_id_ev = request_id.clone();
-                        let res = byok::stream_turn_native(
-                            &cfg,
+                        let res = byok::stream_turn_native_v2(
+                            &provider_cfg,
+                            &model_id,
                             &system,
-                            &api_messages,
+                            &responses_messages,
                             &tool_defs,
+                            thinking_level,
+                            legacy_key.as_deref(),
                             &cancel,
                             |ev| {
-                                let _ = tx.send(WorkerEvt::Stream {
+                                let _ = tx.send(WorkerEvt::CustomTurn {
                                     request_id: req_id_ev.clone(),
                                     event: ev,
                                 });
@@ -1356,7 +2250,7 @@ impl Editor {
                         if let Err(err) = res {
                             let _ = tx.send(WorkerEvt::TurnSendError {
                                 request_id,
-                                message: err,
+                                message: secrets::redact_secrets(&err, &[]),
                             });
                             if let Some(c) = &ctx_opt {
                                 c.request_repaint();
@@ -1368,14 +2262,17 @@ impl Editor {
             {
                 wasm_bindgen_futures::spawn_local(async move {
                     let req_id_ev = request_id.clone();
-                    let res = byok::stream_turn_web(
-                        &cfg,
+                    let res = byok::stream_turn_web_v2(
+                        &provider_cfg,
+                        &model_id,
                         &system,
-                        &api_messages,
+                        &responses_messages,
                         &tool_defs,
+                        thinking_level,
+                        legacy_key.as_deref(),
                         &cancel,
                         |ev| {
-                            let _ = tx.send(WorkerEvt::Stream {
+                            let _ = tx.send(WorkerEvt::CustomTurn {
                                 request_id: req_id_ev.clone(),
                                 event: ev,
                             });
@@ -1388,7 +2285,7 @@ impl Editor {
                     if let Err(err) = res {
                         let _ = tx.send(WorkerEvt::TurnSendError {
                             request_id,
-                            message: err,
+                            message: secrets::redact_secrets(&err, &[]),
                         });
                         if let Some(c) = &ctx_opt {
                             c.request_repaint();
@@ -1426,7 +2323,7 @@ impl Editor {
         };
         let thread_id = thread.id.clone();
         let use_agentic_mode = if first_message { false } else { thread.agentic_mode };
-        let api_messages = thread.to_api_messages(false);
+        let api_messages = thread.effective_api_messages(false);
 
         // Append empty assistant placeholder message to stream into.
         let msg_index = thread.messages.len();
@@ -1441,6 +2338,7 @@ impl Editor {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
         thread.updated_ms = now;
 
@@ -1455,6 +2353,7 @@ impl Editor {
             cur_tool_idx: HashMap::new(),
             cur_tool_json: HashMap::new(),
             stop_reason: None,
+            incomplete_reason: None,
             turn_input_tokens: None,
             turn_output_tokens: None,
             turn_cache_read_tokens: None,
@@ -1484,16 +2383,33 @@ impl Editor {
                 self.assistant.quota = Some(q);
             }
             WorkerEvt::TurnSendError { request_id, message } => {
+                let safe_message = secrets::redact_secrets(&message, &[]);
                 let stream_loc = self
                     .assistant
                     .stream
                     .as_ref()
                     .filter(|s| s.request_id == request_id)
-                    .map(|s| (s.thread_id.clone(), s.msg_index));
-                if let Some((thread_id, msg_index)) = stream_loc {
+                    .map(|s| {
+                        (
+                            s.thread_id.clone(),
+                            s.msg_index,
+                            s.first_message,
+                            s.retry_attempt,
+                        )
+                    });
+                if let Some((thread_id, msg_index, first_message, retry_attempt)) = stream_loc {
                     self.assistant.stream = None;
-                    log::warn!(target: "rustudio::assistant", "Turn send error: {message}");
-                    self.assistant.last_error = Some(message);
+                    if self.assistant_try_handle_overflow_error(
+                        &thread_id,
+                        msg_index,
+                        first_message,
+                        retry_attempt,
+                        &safe_message,
+                    ) {
+                        return;
+                    }
+                    log::warn!(target: "rustudio::assistant", "Turn send error: {safe_message}");
+                    self.assistant.last_error = Some(safe_message);
                     if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
                         cleanup_failed_assistant_turn(t, msg_index);
                     }
@@ -1502,6 +2418,9 @@ impl Editor {
             }
             WorkerEvt::Stream { request_id, event } => {
                 self.assistant_apply_stream_event(&request_id, event);
+            }
+            WorkerEvt::CustomTurn { request_id, event } => {
+                self.assistant_apply_turn_event(&request_id, event);
             }
             WorkerEvt::AssetSearchDone { tool_call_id, result } => {
                 if self
@@ -1615,6 +2534,124 @@ impl Editor {
                 }
             }
         }
+    }
+
+    fn assistant_apply_turn_event(&mut self, request_id: &str, event: byok::TurnEvent) {
+        match event {
+            byok::TurnEvent::Stream(ev) => self.assistant_apply_stream_event(request_id, ev),
+            byok::TurnEvent::ReasoningEcho(echo) => {
+                let Some(stream) = self.assistant.stream.as_mut() else {
+                    return;
+                };
+                if stream.request_id != request_id {
+                    return;
+                }
+                stream.last_event = Instant::now();
+                let thread_id = stream.thread_id.clone();
+                let msg_index = stream.msg_index;
+                if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+                    if let Some(m) = t.messages.get_mut(msg_index) {
+                        m.reasoning_echo = Some(echo);
+                    }
+                }
+            }
+            byok::TurnEvent::ToolArgumentsOverride { content_id, json } => {
+                let Some(stream) = self.assistant.stream.as_mut() else {
+                    return;
+                };
+                if stream.request_id != request_id {
+                    return;
+                }
+                stream.last_event = Instant::now();
+                let thread_id = stream.thread_id.clone();
+                let msg_index = stream.msg_index;
+                if let Some(&tc_idx) = stream.cur_tool_idx.get(&content_id) {
+                    if stream.cur_tool_json.contains_key(&content_id) {
+                        stream.cur_tool_json.insert(content_id, json);
+                    } else {
+                        let parsed = if json.trim().is_empty() {
+                            json!({})
+                        } else {
+                            match serde_json::from_str::<J>(&json) {
+                                Ok(v) if v.is_object() => v,
+                                _ => json!({ "_raw": json }),
+                            }
+                        };
+                        if let Some(t) =
+                            self.assistant.threads.iter_mut().find(|t| t.id == thread_id)
+                        {
+                            if let Some(m) = t.messages.get_mut(msg_index) {
+                                if let Some(tc) = m.tool_calls.get_mut(tc_idx) {
+                                    tc.input = parsed;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            byok::TurnEvent::Incomplete { reason } => {
+                let Some(stream) = self.assistant.stream.as_mut() else {
+                    return;
+                };
+                if stream.request_id != request_id {
+                    return;
+                }
+                stream.last_event = Instant::now();
+                if !reason.is_empty() {
+                    stream.incomplete_reason = Some(reason);
+                }
+            }
+        }
+    }
+
+    fn assistant_try_handle_overflow_error(
+        &mut self,
+        thread_id: &str,
+        msg_index: usize,
+        first_message: bool,
+        retry_attempt: u8,
+        error_text: &str,
+    ) -> bool {
+        if !self.assistant.byok.compaction.auto_compact_enabled
+            || retry_attempt >= 1
+            || self.assistant.active_thread_id != thread_id
+            || !compaction::is_context_overflow(error_text)
+        {
+            return false;
+        }
+        let eff_window = self
+            .assistant
+            .byok
+            .compaction
+            .effective_window(self.assistant.byok.active_model_config().context_window)
+            .0;
+        let fallback_mid = self.assistant.byok.effective_active_model_id();
+        if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+            let cal_mid = t.model_id.clone().unwrap_or(fallback_mid);
+            t.calibration
+                .note_overflow(error_text, Some(&cal_mid), eff_window);
+            if msg_index < t.messages.len() && t.messages[msg_index].role == "assistant" {
+                let empty_tools = !t.messages[msg_index].tool_calls.iter().any(|tc| {
+                    matches!(
+                        tc.status,
+                        ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+                    )
+                });
+                if empty_tools {
+                    t.messages.remove(msg_index);
+                }
+            }
+        }
+        let started = self.assistant_try_start_compaction(
+            true,
+            None,
+            None,
+            Some((first_message, retry_attempt + 1)),
+        );
+        if started {
+            self.assistant.pending_overflow_retry = true;
+        }
+        started
     }
 
     fn assistant_apply_stream_event(&mut self, request_id: &str, event: StreamEvent) {
@@ -1790,10 +2827,16 @@ impl Editor {
                 if cache_read_tokens.is_some() {
                     stream.turn_cache_read_tokens = cache_read_tokens;
                 }
+                let cal_mid = self.assistant.byok.effective_active_model_id();
                 if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+                    let thread_cal_mid = t.model_id.clone().unwrap_or(cal_mid);
                     if let Some(v) = input_tokens {
                         t.usage.last_input_tokens = Some(v);
                         t.usage.last_usage_msg_count = t.messages.len();
+                        t.calibration.record_reported_usage(
+                            &thread_cal_mid,
+                            v.min(u64::from(u32::MAX)) as u32,
+                        );
                     }
                     if let Some(v) = output_tokens {
                         t.usage.last_output_tokens = Some(v);
@@ -1817,6 +2860,7 @@ impl Editor {
         if finish_turn {
             let finished = self.assistant.stream.take();
             let stop_reason = finished.as_ref().and_then(|s| s.stop_reason.clone());
+            let incomplete_reason = finished.as_ref().and_then(|s| s.incomplete_reason.clone());
             let retry_attempt = finished.as_ref().map_or(0, |s| s.retry_attempt);
             let first_message = finished.as_ref().is_some_and(|s| s.first_message);
             if let Some(st) = &finished {
@@ -1837,7 +2881,8 @@ impl Editor {
                     }
                 }
             }
-            if let Some((code, message)) = stream_err {
+            if let Some((code, raw_message)) = stream_err {
+                let message = secrets::redact_secrets(&raw_message, &[]);
                 log::warn!(
                     target: "rustudio::assistant",
                     "Assistant stream error (attempt {}/{}): code={code} message={message}",
@@ -1861,6 +2906,20 @@ impl Editor {
                     })
                     .unwrap_or((0, false));
 
+                if !has_executed_tools
+                    && partial_text_len < AUTO_RETRY_MAX_PARTIAL_TEXT
+                    && self.assistant_try_handle_overflow_error(
+                        &thread_id,
+                        msg_index,
+                        first_message,
+                        retry_attempt,
+                        &message,
+                    )
+                {
+                    self.assistant.save_store();
+                    return;
+                }
+
                 let can_auto_retry = is_retryable_stream_error(&code, &message)
                     && retry_attempt < MAX_TRANSIENT_RETRIES
                     && !has_executed_tools
@@ -1882,18 +2941,23 @@ impl Editor {
                         reason: code,
                     });
                 } else {
+                    let prefix = if self.assistant.byok.resolve_provider_and_model(None, None).is_some() {
+                        "Assistant"
+                    } else {
+                        "Roblox Assistant"
+                    };
                     let msg = if message.is_empty() || message == code {
                         if retry_attempt > 0 {
                             format!(
-                                "Roblox Assistant hit an upstream error ({code}) after retrying. Click Retry or try again in a moment."
+                                "{prefix} hit an upstream error ({code}) after retrying. Click Retry or try again in a moment."
                             )
                         } else {
                             format!(
-                                "Roblox Assistant error ({code}) — upstream error, try sending again."
+                                "{prefix} error ({code}) — upstream error, try sending again."
                             )
                         }
                     } else {
-                        format!("Roblox Assistant error ({code}): {message}")
+                        format!("{prefix} error ({code}): {message}")
                     };
                     self.assistant.last_error = Some(msg);
                     if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -1911,6 +2975,11 @@ impl Editor {
                 if stop_reason.as_deref() == Some("tool_use") || has_tools {
                     self.assistant.pending_turn_after_tools = Some((thread_id, msg_index));
                 } else {
+                    if let Some(reason) = incomplete_reason {
+                        self.assistant.incomplete_notice = Some(format!(
+                            "Response stopped incomplete ({reason}). Partial output was preserved."
+                        ));
+                    }
                     // Refresh quota after a completed response.
                     if let Some(w) = &self.assistant.worker {
                         let _ = w.tx.send(WorkerCmd::FetchQuota);
@@ -3515,6 +4584,412 @@ fn now_ms() -> u64 {
     }
 }
 
+fn build_local_extractive_summary(
+    prior_summary: Option<&str>,
+    items: &[ApiMessage],
+    focus: Option<&str>,
+) -> String {
+    let mut out = String::from("## Conversation Summary (Extractive)\n");
+    if let Some(prior) = prior_summary.filter(|s| !s.trim().is_empty()) {
+        out.push_str("\n### Prior Context\n");
+        let snippet: String = prior.chars().take(1500).collect();
+        out.push_str(&snippet);
+        out.push('\n');
+    }
+    if let Some(f) = focus.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("\n### User Focus\n{}\n", f.trim()));
+    }
+    out.push_str("\n### User Requests & Key Outcomes\n");
+    let formatted = compaction::format_messages_for_summary(items);
+    let mut kept = 0usize;
+    for line in formatted.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let max_chars = 280;
+        let snippet: String = trimmed.chars().take(max_chars).collect();
+        let ellipsis = if trimmed.chars().count() > max_chars {
+            "..."
+        } else {
+            ""
+        };
+        out.push_str(&format!("- {snippet}{ellipsis}\n"));
+        kept += 1;
+        if kept >= 28 {
+            break;
+        }
+    }
+    out
+}
+
+fn combine_compaction_history(prior: Option<&str>, history_text: &str) -> String {
+    match prior.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => format!(
+            "### Prior Compacted Context\n{p}\n\n### New Conversation Segment to Compact\n{history_text}"
+        ),
+        None => history_text.to_string(),
+    }
+}
+
+fn find_safe_api_split(slice: &[ApiMessage]) -> usize {
+    let mid = slice.len() / 2;
+    for offset in 0..slice.len() {
+        let right = mid + offset;
+        if right < slice.len() && right > 0 && !compaction::is_tool_result_carrier_api(&slice[right])
+        {
+            return right;
+        }
+        if mid > offset {
+            let left = mid - offset;
+            if left > 0 && !compaction::is_tool_result_carrier_api(&slice[left]) {
+                return left;
+            }
+        }
+    }
+    mid.max(1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn run_compaction_task_native(
+    byok_target: Option<(providers::CustomProviderConfig, String)>,
+    system_prompt: String,
+    prior_summary: Option<String>,
+    items: Vec<ApiMessage>,
+    focus: Option<String>,
+    last_compacted_msg_id: String,
+    compacted_count: usize,
+    model_id: String,
+    tokens_before: u32,
+    chunk_budget: u32,
+    created_ms: u64,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<CompactionEvt>,
+    ctx_opt: Option<egui::Context>,
+) {
+    let notify = |ev: CompactionEvt| {
+        let _ = tx.send(ev);
+        if let Some(c) = &ctx_opt {
+            c.request_repaint();
+        }
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        notify(CompactionEvt::Canceled);
+        return;
+    }
+
+    let make_marker = |summary: String| {
+        let tokens_after = compaction::estimate_api_messages_tokens(
+            &[ApiMessage {
+                role: "user".into(),
+                content: vec![ContentBlock::Text {
+                    text: compaction::compact_summary_wrapped_text(&summary),
+                }],
+            }],
+            false,
+        );
+        compaction::CompactMarker {
+            id: format!("cmp-{created_ms}"),
+            summary,
+            last_compacted_msg_id: last_compacted_msg_id.clone(),
+            compacted_count,
+            created_ms,
+            model_id: model_id.clone(),
+            tokens_before,
+            tokens_after,
+        }
+    };
+
+    let Some((ref provider_cfg, ref active_model_id)) = byok_target else {
+        let summary = build_local_extractive_summary(
+            prior_summary.as_deref(),
+            &items,
+            focus.as_deref(),
+        );
+        notify(CompactionEvt::Completed(make_marker(summary)));
+        return;
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn summarize_recursive(
+        provider_cfg: &providers::CustomProviderConfig,
+        model_id: &str,
+        system_prompt: &str,
+        prior: Option<&str>,
+        slice: &[ApiMessage],
+        focus: Option<&str>,
+        chunk_budget: u32,
+        depth: u8,
+        cancel: &Arc<AtomicBool>,
+        notify: &dyn Fn(CompactionEvt),
+    ) -> Result<String, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let est_tokens = compaction::estimate_api_messages_tokens(slice, false)
+            .saturating_add(compaction::estimate_wire_tokens(prior.unwrap_or_default()));
+        if depth < 3 && slice.len() >= 4 && est_tokens > chunk_budget.max(4_000) {
+            let mid = find_safe_api_split(slice);
+            notify(CompactionEvt::Progress(format!(
+                "Splitting large history chunk (depth {})...",
+                depth + 1
+            )));
+            let first = summarize_recursive(
+                provider_cfg,
+                model_id,
+                system_prompt,
+                prior,
+                &slice[..mid],
+                focus,
+                chunk_budget,
+                depth + 1,
+                cancel,
+                notify,
+            )?;
+            return summarize_recursive(
+                provider_cfg,
+                model_id,
+                system_prompt,
+                Some(&first),
+                &slice[mid..],
+                focus,
+                chunk_budget,
+                depth + 1,
+                cancel,
+                notify,
+            );
+        }
+
+        let history_text = compaction::format_messages_for_summary(slice);
+        let combined = combine_compaction_history(prior, &history_text);
+        let prompt = compaction::build_compaction_user_message(&combined, focus);
+        let resp_msgs = vec![responses::ResponsesInputMessage {
+            role: "user".into(),
+            content: vec![ContentBlock::Text { text: prompt }],
+            reasoning_echo: None,
+        }];
+        let mut summary_text = String::new();
+        let mut stream_err: Option<String> = None;
+
+        let res = byok::stream_turn_native_v2(
+            provider_cfg,
+            model_id,
+            system_prompt,
+            &resp_msgs,
+            &[],
+            ThinkingLevel::Off,
+            None,
+            cancel,
+            |ev| match ev {
+                byok::TurnEvent::Stream(StreamEvent::TextDelta { text, .. }) => {
+                    summary_text.push_str(&text);
+                }
+                byok::TurnEvent::Stream(StreamEvent::Error { code, message }) => {
+                    stream_err = Some(format!("{code}: {message}"));
+                }
+                _ => {}
+            },
+        );
+
+        let outcome = match (res, stream_err) {
+            (_, Some(e)) => Err(e),
+            (Err(e), _) => Err(e),
+            (Ok(()), None) => {
+                let trimmed = summary_text.trim().to_string();
+                if trimmed.is_empty() {
+                    Err("Model returned an empty compaction summary.".into())
+                } else {
+                    Ok(trimmed)
+                }
+            }
+        };
+
+        match outcome {
+            Ok(ok) => Ok(ok),
+            Err(err) if depth < 3 && slice.len() >= 4 && compaction::is_context_overflow(&err) => {
+                let mid = find_safe_api_split(slice);
+                notify(CompactionEvt::Progress(format!(
+                    "Context overflow during compaction — splitting chunk (depth {})...",
+                    depth + 1
+                )));
+                let first = summarize_recursive(
+                    provider_cfg,
+                    model_id,
+                    system_prompt,
+                    prior,
+                    &slice[..mid],
+                    focus,
+                    chunk_budget,
+                    depth + 1,
+                    cancel,
+                    notify,
+                )?;
+                summarize_recursive(
+                    provider_cfg,
+                    model_id,
+                    system_prompt,
+                    Some(&first),
+                    &slice[mid..],
+                    focus,
+                    chunk_budget,
+                    depth + 1,
+                    cancel,
+                    notify,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    notify(CompactionEvt::Progress(
+        "Generating conversation summary...".into(),
+    ));
+    match summarize_recursive(
+        provider_cfg,
+        active_model_id,
+        &system_prompt,
+        prior_summary.as_deref(),
+        &items,
+        focus.as_deref(),
+        chunk_budget,
+        0,
+        &cancel,
+        &notify,
+    ) {
+        Ok(summary) => {
+            if cancel.load(Ordering::Relaxed) {
+                notify(CompactionEvt::Canceled);
+                return;
+            }
+            notify(CompactionEvt::Completed(make_marker(summary)));
+        }
+        Err(err) if err == "cancelled" || cancel.load(Ordering::Relaxed) => {
+            notify(CompactionEvt::Canceled);
+        }
+        Err(err) => {
+            notify(CompactionEvt::Failed(err));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
+fn run_compaction_task_web(
+    byok_target: Option<(providers::CustomProviderConfig, String)>,
+    system_prompt: String,
+    prior_summary: Option<String>,
+    items: Vec<ApiMessage>,
+    focus: Option<String>,
+    last_compacted_msg_id: String,
+    compacted_count: usize,
+    model_id: String,
+    tokens_before: u32,
+    _chunk_budget: u32,
+    created_ms: u64,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<CompactionEvt>,
+    ctx_opt: Option<egui::Context>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let notify = |ev: CompactionEvt| {
+            let _ = tx.send(ev);
+            if let Some(c) = &ctx_opt {
+                c.request_repaint();
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            notify(CompactionEvt::Canceled);
+            return;
+        }
+        let make_marker = |summary: String| {
+            let tokens_after = compaction::estimate_api_messages_tokens(
+                &[ApiMessage {
+                    role: "user".into(),
+                    content: vec![ContentBlock::Text {
+                        text: compaction::compact_summary_wrapped_text(&summary),
+                    }],
+                }],
+                false,
+            );
+            compaction::CompactMarker {
+                id: format!("cmp-{created_ms}"),
+                summary,
+                last_compacted_msg_id: last_compacted_msg_id.clone(),
+                compacted_count,
+                created_ms,
+                model_id: model_id.clone(),
+                tokens_before,
+                tokens_after,
+            }
+        };
+
+        let Some((ref provider_cfg, ref active_model_id)) = byok_target else {
+            let summary = build_local_extractive_summary(
+                prior_summary.as_deref(),
+                &items,
+                focus.as_deref(),
+            );
+            notify(CompactionEvt::Completed(make_marker(summary)));
+            return;
+        };
+
+        notify(CompactionEvt::Progress(
+            "Generating conversation summary...".into(),
+        ));
+        let history_text = compaction::format_messages_for_summary(&items);
+        let combined = combine_compaction_history(prior_summary.as_deref(), &history_text);
+        let prompt = compaction::build_compaction_user_message(&combined, focus.as_deref());
+        let resp_msgs = vec![responses::ResponsesInputMessage {
+            role: "user".into(),
+            content: vec![ContentBlock::Text { text: prompt }],
+            reasoning_echo: None,
+        }];
+        let mut summary_text = String::new();
+        let mut stream_err: Option<String> = None;
+
+        let res = byok::stream_turn_web_v2(
+            provider_cfg,
+            active_model_id,
+            &system_prompt,
+            &resp_msgs,
+            &[],
+            ThinkingLevel::Off,
+            None,
+            &cancel,
+            |ev| match ev {
+                byok::TurnEvent::Stream(StreamEvent::TextDelta { text, .. }) => {
+                    summary_text.push_str(&text);
+                }
+                byok::TurnEvent::Stream(StreamEvent::Error { code, message }) => {
+                    stream_err = Some(format!("{code}: {message}"));
+                }
+                _ => {}
+            },
+        )
+        .await;
+
+        if cancel.load(Ordering::Relaxed) {
+            notify(CompactionEvt::Canceled);
+            return;
+        }
+        match (res, stream_err) {
+            (_, Some(e)) | (Err(e), _) => notify(CompactionEvt::Failed(e)),
+            (Ok(()), None) => {
+                let trimmed = summary_text.trim().to_string();
+                if trimmed.is_empty() {
+                    notify(CompactionEvt::Failed(
+                        "Model returned an empty compaction summary.".into(),
+                    ));
+                } else {
+                    notify(CompactionEvt::Completed(make_marker(trimmed)));
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3533,6 +5008,7 @@ mod tests {
             model_name: None,
             context_note: Some("<system-reminder>Edit</system-reminder>".into()),
             thinking_expanded: false,
+            reasoning_echo: None,
         });
         t.messages.push(ChatMessage {
             id: "a1".into(),
@@ -3555,6 +5031,7 @@ mod tests {
             model_name: Some("Assistant/test".into()),
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
 
         let api_msgs = t.to_api_messages(false);
@@ -3608,6 +5085,7 @@ mod tests {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
         let msgs = t.to_api_messages(false);
         assert_eq!(msgs.len(), 2);
@@ -3653,6 +5131,7 @@ mod tests {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
         // Simulated mid-stream `api_status_error`: unsigned thinking + partial text
         // + half-streamed `ask_questions` still in `Running`.
@@ -3677,6 +5156,7 @@ mod tests {
             model_name: Some("Assistant/test".into()),
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
 
         // Even before cleanup, to_api_messages must strip unsigned Thinking and
@@ -3715,6 +5195,7 @@ mod tests {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
         cleanup_failed_assistant_turn(&mut t, 2);
         assert_eq!(t.messages.len(), 2);
@@ -3734,6 +5215,7 @@ mod tests {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
         t.messages.push(ChatMessage {
             id: "a1".into(),
@@ -3772,6 +5254,7 @@ mod tests {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
         // Two consecutive assistant messages without a user turn in between must merge.
         t.messages.push(ChatMessage {
@@ -3785,6 +5268,7 @@ mod tests {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
         t.messages.push(ChatMessage {
             id: "a3".into(),
@@ -3797,6 +5281,7 @@ mod tests {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         });
 
         let api = t.to_api_messages(false);
@@ -3846,5 +5331,130 @@ mod tests {
             summarize_tool_content(&image_only),
             "Captured viewport screenshot."
         );
+    }
+
+    #[test]
+    fn effective_messages_respect_compaction_markers_and_revert() {
+        let mut t = Thread::new(AssistantMode::Agent);
+        t.messages.push(ChatMessage {
+            id: "u1".into(),
+            role: "user".into(),
+            text: "Build an obby game".into(),
+            ..Default::default()
+        });
+        t.messages.push(ChatMessage {
+            id: "a1".into(),
+            role: "assistant".into(),
+            text: "Created Stage 1".into(),
+            ..Default::default()
+        });
+        t.messages.push(ChatMessage {
+            id: "u2".into(),
+            role: "user".into(),
+            text: "Now add checkpoints".into(),
+            ..Default::default()
+        });
+        t.messages.push(ChatMessage {
+            id: "a2".into(),
+            role: "assistant".into(),
+            text: "Added checkpoint script".into(),
+            ..Default::default()
+        });
+
+        t.compact_markers.push(compaction::CompactMarker {
+            id: "cmp-1".into(),
+            summary: "User wants an obby; Stage 1 built.".into(),
+            last_compacted_msg_id: "a1".into(),
+            compacted_count: 2,
+            created_ms: 100,
+            model_id: "gpt-6.1-sol".into(),
+            tokens_before: 500,
+            tokens_after: 120,
+        });
+
+        let api = t.effective_api_messages(true);
+        // Consecutive user turns are merged: [summary + u2 (one user turn), a2].
+        assert_eq!(api.len(), 2);
+        assert!(matches!(
+            &api[0].content[0],
+            ContentBlock::Text { text } if text.contains("Stage 1 built")
+        ));
+        assert!(matches!(
+            &api[0].content[1],
+            ContentBlock::Text { text } if text == "Now add checkpoints"
+        ));
+
+        // Repeated compaction uses only the newest marker.
+        t.messages.push(ChatMessage {
+            id: "u3".into(),
+            role: "user".into(),
+            text: "Add coins".into(),
+            ..Default::default()
+        });
+        t.compact_markers.push(compaction::CompactMarker {
+            id: "cmp-2".into(),
+            summary: "Stage 1 and checkpoints ready.".into(),
+            last_compacted_msg_id: "a2".into(),
+            compacted_count: 4,
+            created_ms: 200,
+            model_id: "gpt-6.1-sol".into(),
+            tokens_before: 800,
+            tokens_after: 140,
+        });
+        let api2 = t.effective_api_messages(true);
+        assert_eq!(api2.len(), 1); // cmp-2 summary merged with u3
+
+        // Reverting latest marker restores a2/u2 tail; popping both restores full original chat.
+        t.compact_markers.pop();
+        assert_eq!(t.effective_api_messages(true).len(), 3); // (cmp-1 + u2), a2, u3
+        t.compact_markers.pop();
+        assert_eq!(t.effective_api_messages(true).len(), 5); // all original messages intact
+    }
+
+    #[test]
+    fn reasoning_echo_preserved_in_effective_responses_messages() {
+        let mut t = Thread::new(AssistantMode::Agent);
+        t.messages.push(ChatMessage {
+            id: "u1".into(),
+            role: "user".into(),
+            text: "Inspect lighting".into(),
+            ..Default::default()
+        });
+        t.messages.push(ChatMessage {
+            id: "a1".into(),
+            role: "assistant".into(),
+            text: "Lighting checked.".into(),
+            reasoning_echo: Some(responses::ReasoningEcho {
+                provider_kind: responses::RESPONSES_PROVIDER_KIND.into(),
+                model_id: "gpt-6.1-sol".into(),
+                upstream_identity: Some("https://api.xingchiapi.com".into()),
+                items: vec![responses::ReasoningEchoItem {
+                    id: "rs_123".into(),
+                    encrypted_content: Some("enc_blob".into()),
+                    summary: vec!["Checked ShadowSoftness".into()],
+                }],
+            }),
+            ..Default::default()
+        });
+
+        let resp_msgs = t.effective_responses_messages(true);
+        assert!(resp_msgs.iter().any(|m| {
+            m.reasoning_echo.as_ref().is_some_and(|echo| {
+                echo.items.iter().any(|it| {
+                    it.id == "rs_123" && it.encrypted_content.as_deref() == Some("enc_blob")
+                })
+            })
+        }));
+    }
+
+    #[test]
+    fn calibration_and_overflow_detection_update_model_ratio() {
+        let mut cal = compaction::ModelCalibration::default();
+        cal.record_dispatch("gpt-6.1-sol", 128_000, 10_000);
+        cal.record_reported_usage("gpt-6.1-sol", 20_000);
+        assert!(cal.ratio_for("gpt-6.1-sol") >= 1.9);
+        assert!(cal.note_overflow("maximum context length exceeded (140000 > 128000)", Some("gpt-6.1-sol"), 128_000));
+        assert!(cal.sent_past_extrapolated_limit);
+        assert!(cal.calibrated(10_000, "gpt-6.1-sol") > 20_000);
     }
 }

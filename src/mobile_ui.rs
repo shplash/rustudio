@@ -2025,6 +2025,31 @@ struct LivePlayPillActions {
     toggle_client_hq: Option<usize>,
     toggle_default_hq: Option<bool>,
     toggle_editor_ui: bool,
+    toggle_assistant_overlay: bool,
+}
+
+pub(crate) fn should_preserve_drawer_on_play(
+    open_drawer: Option<MobileDrawer>,
+    keep_open_during_play: bool,
+) -> bool {
+    keep_open_during_play && open_drawer == Some(MobileDrawer::Assistant)
+}
+
+pub(crate) fn should_render_play_assistant_overlay(
+    client_playing: bool,
+    play_editor_ui_open: bool,
+    open_drawer: Option<MobileDrawer>,
+    last_drawer: Option<MobileDrawer>,
+    drawer_anim: f32,
+    keep_open_during_play: bool,
+) -> bool {
+    client_playing
+        && !play_editor_ui_open
+        && keep_open_during_play
+        && (open_drawer == Some(MobileDrawer::Assistant)
+            || (open_drawer.is_none()
+                && last_drawer == Some(MobileDrawer::Assistant)
+                && drawer_anim > 0.005))
 }
 
 fn has_hardware_keyboard() -> bool {
@@ -3763,7 +3788,12 @@ impl Editor {
             self.mobile_ui.active_script = self.mobile_ui.open_scripts.first().copied();
         }
         if std::mem::take(&mut self.switch_to_viewport) {
-            self.mobile_ui.open_drawer = None;
+            if !should_preserve_drawer_on_play(
+                self.mobile_ui.open_drawer,
+                self.assistant.appearance.keep_open_during_play,
+            ) {
+                self.mobile_ui.open_drawer = None;
+            }
             self.mobile_ui.menu_open = false;
             self.mobile_ui.insert_open = false;
             self.mobile_ui.open_dropdown = None;
@@ -3812,7 +3842,16 @@ impl Editor {
             let mut moving = false;
             moving |= step_anim(&mut m.anims.menu, m.menu_open && not_custom, dt, 0.18, 0.13);
             moving |= step_anim(&mut m.anims.insert, m.insert_open && not_custom, dt, 0.17, 0.13);
-            let allow_drawer_anim = not_custom || (client_playing && m.play_editor_ui_open);
+            let play_assistant_overlay = should_render_play_assistant_overlay(
+                client_playing,
+                m.play_editor_ui_open,
+                m.open_drawer,
+                m.anims.last_drawer,
+                m.anims.drawer,
+                self.assistant.appearance.keep_open_during_play,
+            );
+            let allow_drawer_anim =
+                not_custom || (client_playing && m.play_editor_ui_open) || play_assistant_overlay;
             moving |= step_anim(&mut m.anims.drawer, m.open_drawer.is_some() && allow_drawer_anim, dt, 0.21, 0.16);
             moving |= step_anim(&mut m.drawer_page_anim, true, dt, 0.17, 0.17);
             moving |= step_anim(&mut m.anims.dropdown, m.open_dropdown.is_some() && not_custom, dt, 0.16, 0.12);
@@ -3938,6 +3977,18 @@ impl Editor {
             }
             if self.device_sim.controller {
                 self.mobile_play_controller_sheet(ctx, screen, insets, portrait);
+            }
+            if should_render_play_assistant_overlay(
+                client_playing,
+                self.mobile_ui.play_editor_ui_open,
+                self.mobile_ui.open_drawer,
+                self.mobile_ui.anims.last_drawer,
+                self.mobile_ui.anims.drawer,
+                self.assistant.appearance.keep_open_during_play,
+            ) {
+                self.mobile_active_drawer(ctx, screen, insets, ime_h, portrait);
+            } else {
+                self.mobile_ui.widget_rects.remove("mobile_drawer_sheet");
             }
             self.mobile_virtual_keyboard_ui(ctx, screen, insets, portrait);
             return;
@@ -5184,6 +5235,33 @@ impl Editor {
             }
         }
         if show_play_drawers {
+            if self.assistant.appearance.keep_open_during_play {
+                let ai_open = self.mobile_ui.open_drawer == Some(MobileDrawer::Assistant);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_btn_w, btn_h), Sense::click());
+                let fill = if ai_open {
+                    theme::accent()
+                } else if resp.hovered() {
+                    glass_ink(32)
+                } else {
+                    glass_ink(22)
+                };
+                ui.painter().rect_filled(r, 12.0, fill);
+                let icon_r = Rect::from_center_size(r.center(), Vec2::splat((if portrait { 15.0 } else { 16.0 }) * s));
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    icon_r,
+                    "sparkles",
+                    if ai_open { theme::text_on(fill) } else { theme::text() },
+                );
+                let resp = if ui.input(|i| i.has_touch_screen()) {
+                    resp
+                } else {
+                    resp.on_hover_text(if ai_open { "Hide AI Assistant" } else { "Show AI Assistant" })
+                };
+                if resp.clicked() {
+                    actions.toggle_assistant_overlay = true;
+                }
+            }
             // Eye toggle button: reveals/hides the full Editor HUD (top bar, tools,
             // drawers, Explorer, Properties, Output, Assistant, etc.) during Playtest.
             {
@@ -5308,9 +5386,23 @@ impl Editor {
             if self.mobile_ui.play_editor_ui_open {
                 self.mobile_ui.hud_hidden = false;
             } else {
-                self.mobile_ui.open_drawer = None;
+                if !should_preserve_drawer_on_play(
+                    self.mobile_ui.open_drawer,
+                    self.assistant.appearance.keep_open_during_play,
+                ) {
+                    self.mobile_ui.open_drawer = None;
+                }
                 self.close_mobile_transient_popups();
                 android_bridge::hide_keyboard_now();
+            }
+        }
+        if actions.toggle_assistant_overlay {
+            android_bridge::haptic(HapticKind::Tick);
+            if self.mobile_ui.open_drawer == Some(MobileDrawer::Assistant) {
+                self.mobile_ui.open_drawer = None;
+                android_bridge::hide_keyboard_now();
+            } else {
+                self.mobile_ui.open_drawer = Some(MobileDrawer::Assistant);
             }
         }
     }
@@ -5347,8 +5439,10 @@ impl Editor {
         let mut live_actions = LivePlayPillActions::default();
         let mut dragged_delta: Option<Vec2> = None;
         let mut drag_finished = false;
+        let play_ai_open = self.assistant.appearance.keep_open_during_play
+            && self.mobile_ui.open_drawer == Some(MobileDrawer::Assistant);
         let area_resp = egui::Area::new(egui::Id::new("mobile_play_top_pill"))
-            .order(if self.mobile_ui.play_editor_ui_open {
+            .order(if self.mobile_ui.play_editor_ui_open || play_ai_open {
                 egui::Order::Foreground
             } else {
                 egui::Order::Middle
@@ -7806,7 +7900,12 @@ impl Editor {
         if pending_play {
             android_bridge::haptic(HapticKind::Double);
             self.close_mobile_transient_popups();
-            self.mobile_ui.open_drawer = None;
+            if !should_preserve_drawer_on_play(
+                self.mobile_ui.open_drawer,
+                self.assistant.appearance.keep_open_during_play,
+            ) {
+                self.mobile_ui.open_drawer = None;
+            }
             self.ui_action(ctx, "test");
             ctx.request_repaint();
         }
@@ -9845,17 +9944,25 @@ impl Editor {
                 })
                 .is_some_and(|b| b.extras.collapse_mode == crate::bee_animate::CollapseMode::MiniBar);
         let ime_gap = if scripts_typing_ime { 2.0 } else { 6.0 };
+        let is_assistant = drawer == MobileDrawer::Assistant;
+        let assistant_pos = self.assistant.appearance.panel_position;
+        let assistant_width_frac = self.assistant.appearance.panel_width_fraction;
+        let assistant_height_frac = self.assistant.appearance.portrait_height_fraction();
+        let in_play_overlay = self.mobile_client_playing() && !self.mobile_ui.play_editor_ui_open;
         let drawer_rect = if portrait {
             let safe_top = screen.min.y
                 + insets[1].max(2.0)
                 + if scripts_expanded || wide_expanded { 2.0 } else { 48.0 };
-            let dock_top = self
-                .mobile_ui
-                .widget_rects
-                .get("drawers")
-                .filter(|r| r.width() > r.height() && r.max.y > screen.max.y - insets[3] - 120.0)
-                .map(|r| r.min.y - 6.0)
-                .unwrap_or(screen.max.y - insets[3].max(8.0) - 58.0);
+            let dock_top = if is_assistant && in_play_overlay {
+                screen.max.y - insets[3].max(8.0)
+            } else {
+                self.mobile_ui
+                    .widget_rects
+                    .get("drawers")
+                    .filter(|r| r.width() > r.height() && r.max.y > screen.max.y - insets[3] - 120.0)
+                    .map(|r| r.min.y - 6.0)
+                    .unwrap_or(screen.max.y - insets[3].max(8.0) - 58.0)
+            };
             let bottom = if ime_open {
                 (screen.max.y - ime_h - ime_gap).max(safe_top + 110.0)
             } else {
@@ -9865,6 +9972,10 @@ impl Editor {
                 (bottom - 94.0).max(safe_top)
             } else if scripts_expanded || wide_expanded {
                 safe_top
+            } else if is_assistant {
+                let max_h = (bottom - safe_top).max(160.0);
+                let h = (screen.height() * assistant_height_frac).clamp(160.0, max_h);
+                (bottom - h).max(safe_top)
             } else {
                 let frac = if wide_bottom { 0.48 } else { 0.44 };
                 let h = (screen.height() * frac).clamp(160.0, 440.0);
@@ -9903,10 +10014,37 @@ impl Editor {
                 (bottom - h).max(safe_top)
             };
             Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
+        } else if is_assistant && assistant_pos == crate::assistant::appearance::PanelPosition::Bottom {
+            let top = screen.min.y
+                + insets[1].max(2.0)
+                + if assistant_typing_ime || ime_open { 2.0 } else { 46.0 };
+            let left = screen.min.x + insets[0].max(6.0);
+            let right_dock_reserve = if in_play_overlay {
+                0.0
+            } else {
+                self.mobile_ui
+                    .widget_rects
+                    .get("drawers")
+                    .map(|r| (screen.max.x - insets[2].max(4.0) - r.min.x + 8.0).clamp(52.0, 80.0))
+                    .unwrap_or(62.0)
+            };
+            let right = (screen.max.x - insets[2].max(6.0) - right_dock_reserve).max(left + 260.0);
+            let bottom = if ime_open {
+                (screen.max.y - ime_h - ime_gap).max(top + 84.0)
+            } else {
+                (screen.max.y - insets[3].max(8.0)).max(top + 160.0)
+            };
+            let max_h = (bottom - top).max(160.0);
+            let h = ((screen.height() - ime_h) * assistant_height_frac).clamp(160.0, max_h);
+            Rect::from_min_max(Pos2::new(left, (bottom - h).max(top)), Pos2::new(right, bottom))
         } else {
             let avail_w = (screen.width() - insets[0].max(4.0) - insets[2].max(4.0)).max(240.0);
             let w = if scripts_expanded {
                 avail_w
+            } else if is_assistant {
+                (avail_w * assistant_width_frac)
+                    .clamp(240.0, (avail_w * 0.72).max(240.0))
+                    .min(avail_w)
             } else {
                 self.mobile_ui.landscape_drawer_width(screen.width()).min(avail_w)
             };
@@ -9918,10 +10056,15 @@ impl Editor {
             } else {
                 (screen.max.y - insets[3].max(8.0)).max(top + 160.0)
             };
-            Rect::from_min_max(
-                Pos2::new(screen.max.x - insets[2].max(4.0) - w, top),
-                Pos2::new(screen.max.x - insets[2].max(4.0), bottom),
-            )
+            if is_assistant && assistant_pos == crate::assistant::appearance::PanelPosition::Left {
+                let x = screen.min.x + insets[0].max(4.0);
+                Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + w, bottom))
+            } else {
+                Rect::from_min_max(
+                    Pos2::new(screen.max.x - insets[2].max(4.0) - w, top),
+                    Pos2::new(screen.max.x - insets[2].max(4.0), bottom),
+                )
+            }
         };
         // Lock drawer geometry while a finger or mouse button is held down (and
         // on the release frame where buffered taps deliver clicks) so transient
@@ -9950,8 +10093,13 @@ impl Editor {
             && (ime_open || drawer_rect.height() < 260.0))
             || (assistant_typing_ime && drawer_rect.height() < 260.0)
             || (ime_open && drawer_rect.height() < 230.0);
-        let slide_off = if portrait || wide_bottom {
+        let slide_off = if portrait
+            || wide_bottom
+            || (is_assistant && assistant_pos == crate::assistant::appearance::PanelPosition::Bottom)
+        {
             Vec2::new(0.0, (1.0 - ease) * (drawer_rect.height() * 0.45 + 32.0))
+        } else if is_assistant && assistant_pos == crate::assistant::appearance::PanelPosition::Left {
+            Vec2::new(-(1.0 - ease) * (drawer_rect.width() * 0.45 + 32.0), 0.0)
         } else {
             Vec2::new((1.0 - ease) * (drawer_rect.width() * 0.45 + 32.0), 0.0)
         };
@@ -9985,12 +10133,15 @@ impl Editor {
                 ui.set_min_size(drawer_rect.size());
                 ui.set_max_size(drawer_rect.size());
                 let frame_pad: i8 = if compact_script_chrome { 4 } else { 8 };
+                let drawer_fill = if is_fullscreen_sheet {
+                    glass_surface(255)
+                } else if is_assistant {
+                    glass_surface(self.assistant.appearance.glass_alpha_u8())
+                } else {
+                    glass_surface(245)
+                };
                 Frame::new()
-                    .fill(if is_fullscreen_sheet {
-                        glass_surface(255)
-                    } else {
-                        glass_surface(245)
-                    })
+                    .fill(drawer_fill)
                     .stroke(glass_border())
                     .corner_radius(CornerRadius::same(if compact_script_chrome { 10 } else { 14 }))
                     .inner_margin(Margin::same(frame_pad))
@@ -13689,5 +13840,88 @@ mod tests {
         assert!(e_tight.height() >= 44.0);
         assert_eq!(e_tight.max.y, t_tight.min.y);
         assert!(t_tight.height() >= 32.0);
+    }
+
+    #[test]
+    fn assistant_play_persistence_preserves_only_assistant_when_enabled() {
+        use super::MobileDrawer;
+        assert!(super::should_preserve_drawer_on_play(
+            Some(MobileDrawer::Assistant),
+            true,
+        ));
+        assert!(!super::should_preserve_drawer_on_play(
+            Some(MobileDrawer::Assistant),
+            false,
+        ));
+        assert!(!super::should_preserve_drawer_on_play(
+            Some(MobileDrawer::Explorer),
+            true,
+        ));
+        assert!(!super::should_preserve_drawer_on_play(
+            Some(MobileDrawer::Scripts),
+            true,
+        ));
+        assert!(!super::should_preserve_drawer_on_play(None, true));
+
+        // Play entry with Assistant open renders overlay when editor HUD is hidden.
+        assert!(super::should_render_play_assistant_overlay(
+            true,
+            false,
+            Some(MobileDrawer::Assistant),
+            Some(MobileDrawer::Assistant),
+            1.0,
+            true,
+        ));
+        // Closing Assistant during Play animates out while drawer_anim > 0.005, then stops.
+        assert!(super::should_render_play_assistant_overlay(
+            true,
+            false,
+            None,
+            Some(MobileDrawer::Assistant),
+            0.25,
+            true,
+        ));
+        assert!(!super::should_render_play_assistant_overlay(
+            true,
+            false,
+            None,
+            Some(MobileDrawer::Assistant),
+            0.0,
+            true,
+        ));
+        // Full Editor HUD open renders standard drawer path instead of overlay.
+        assert!(!super::should_render_play_assistant_overlay(
+            true,
+            true,
+            Some(MobileDrawer::Assistant),
+            Some(MobileDrawer::Assistant),
+            1.0,
+            true,
+        ));
+        // Feature disabled or non-Assistant drawer never renders Play overlay.
+        assert!(!super::should_render_play_assistant_overlay(
+            true,
+            false,
+            Some(MobileDrawer::Assistant),
+            Some(MobileDrawer::Assistant),
+            1.0,
+            false,
+        ));
+        assert!(!super::should_render_play_assistant_overlay(
+            true,
+            false,
+            None,
+            Some(MobileDrawer::Explorer),
+            0.5,
+            true,
+        ));
+        assert!(!super::should_render_play_assistant_overlay(
+            false,
+            false,
+            Some(MobileDrawer::Assistant),
+            Some(MobileDrawer::Assistant),
+            1.0,
+            true,
+        ));
     }
 }

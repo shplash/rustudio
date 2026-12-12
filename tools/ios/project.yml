@@ -55,6 +55,7 @@ targets:
       - sdk: IOSurface.framework
       - sdk: Metal.framework
       - sdk: QuartzCore.framework
+      - sdk: SafariServices.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
       - sdk: UIKit.framework

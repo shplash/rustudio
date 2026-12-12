@@ -50,6 +50,8 @@ rustc-hash = "2"
 sha2 = "0.10"
 blake3 = "1"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
+base64 = "0.23"
+url = "2"
 rustudio-account = { path = "crates/rustudio-account" }
 rustudio-net = { path = "crates/rustudio-net" }
 
@@ -64,6 +66,7 @@ notify = "8"
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
 ureq = "3"
 dirs = "6"
+ring = "0.17"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
 # HttpService:CreateWebStreamClient (WebSocket type)

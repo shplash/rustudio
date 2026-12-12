@@ -6992,8 +6992,14 @@ impl RustudioApp {
             ctx.set_zoom_factor(ed.ui.zoom);
         }
         ed.cloud_poll(ctx);
-        // No editor shortcut pass: all ordinary keys belong to the game.
-        ed.game_keys(ctx);
+        let show_play_assistant = ed.game.is_playing()
+            && ed.assistant.appearance.keep_open_during_play
+            && ed.ui.panels_open.contains("AI Assistant");
+        // No editor shortcut pass: all ordinary keys belong to the game unless
+        // the user is actively typing inside the persistent AI Assistant overlay.
+        if !(show_play_assistant && ctx.egui_wants_keyboard_input()) {
+            ed.game_keys(ctx);
+        }
         self.watchdog.stage("scene synchronization", "fullscreen viewport");
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
@@ -7001,6 +7007,77 @@ impl RustudioApp {
                 let _p = rustudio_core::bench::scope("viewport");
                 ed.immersive_viewport_ui(ui);
             });
+        if show_play_assistant {
+            let screen = ctx.content_rect();
+            let pos = ed.assistant.appearance.panel_position;
+            let w_frac = ed.assistant.appearance.panel_width_fraction;
+            let h_frac = ed.assistant.appearance.portrait_height_fraction();
+            let alpha = ed.assistant.appearance.glass_alpha_u8();
+            let overlay_rect = match pos {
+                crate::assistant::appearance::PanelPosition::Bottom => {
+                    let avail_h = (screen.height() - 56.0).max(180.0);
+                    let h = (screen.height() * h_frac).clamp(180.0, (screen.height() * 0.68).max(180.0)).min(avail_h);
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(screen.min.x + 16.0, (screen.max.y - 12.0 - h).max(screen.min.y + 44.0)),
+                        egui::Pos2::new((screen.max.x - 16.0).max(screen.min.x + 280.0), screen.max.y - 12.0),
+                    )
+                }
+                crate::assistant::appearance::PanelPosition::Left => {
+                    let avail_w = (screen.width() - 24.0).max(260.0);
+                    let w = (screen.width() * w_frac).clamp(260.0, (screen.width() * 0.68).max(260.0)).min(avail_w);
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(screen.min.x + 12.0, screen.min.y + 44.0),
+                        egui::Pos2::new(screen.min.x + 12.0 + w, (screen.max.y - 12.0).max(screen.min.y + 200.0)),
+                    )
+                }
+                crate::assistant::appearance::PanelPosition::Right => {
+                    let avail_w = (screen.width() - 24.0).max(260.0);
+                    let w = (screen.width() * w_frac).clamp(260.0, (screen.width() * 0.68).max(260.0)).min(avail_w);
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new((screen.max.x - 12.0 - w).max(screen.min.x + 12.0), screen.min.y + 44.0),
+                        egui::Pos2::new(screen.max.x - 12.0, (screen.max.y - 12.0).max(screen.min.y + 200.0)),
+                    )
+                }
+            };
+            let base = theme::panel();
+            let fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+            egui::Area::new(egui::Id::new("desktop_play_assistant_overlay"))
+                .order(egui::Order::Middle)
+                .fixed_pos(overlay_rect.min)
+                .default_size(overlay_rect.size())
+                .constrain(false)
+                .sense(egui::Sense::click_and_drag())
+                .show(ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(overlay_rect.size(), egui::Sense::hover());
+                    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                    c.set_clip_rect(r);
+                    let ui = &mut c;
+                    ui.set_min_size(overlay_rect.size());
+                    ui.set_max_size(overlay_rect.size());
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0, theme::divider()))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            let inner = overlay_rect.size() - egui::Vec2::splat(16.0);
+                            ui.set_width(inner.x.max(120.0));
+                            ui.set_max_width(inner.x.max(120.0));
+                            ui.set_min_height(inner.y.max(80.0));
+                            ui.set_max_height(inner.y.max(80.0));
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("AI Assistant").strong().color(theme::text()));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("×").on_hover_text("Hide AI Assistant").clicked() {
+                                        ed.ui.panels_open.remove("AI Assistant");
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ed.assistant_ui(ui);
+                        });
+                });
+        }
         ed.fullscreen_hint(ctx);
         ed.user_screenshot_tick(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);

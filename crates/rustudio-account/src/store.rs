@@ -11,7 +11,7 @@ const OLD_OAUTH_USER: &str = "roblox-oauth-tokens";
 
 /// Which store holds a saved session secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StorageBackend {
+pub enum StorageBackend {
     Keyring,
     /// Local 0o600 file used on desktop Linux/Unix when no Secret Service
     /// keyring is available.
@@ -218,10 +218,62 @@ fn mobile_secret_path(user: &str) -> std::path::PathBuf {
     base.join("rustudio").join("secrets").join(safe)
 }
 
+#[cfg(all(not(test), target_os = "ios"))]
+mod ios_keychain {
+    use std::ffi::CString;
+    use std::os::raw::c_char;
+
+    unsafe extern "C" {
+        fn rustudio_ios_keychain_set(key: *const c_char, data: *const u8, len: usize) -> i32;
+        fn rustudio_ios_keychain_get(key: *const c_char, out_len: *mut usize) -> *mut u8;
+        fn rustudio_ios_keychain_delete(key: *const c_char) -> i32;
+        fn rustudio_ios_keychain_free(ptr: *mut u8, len: usize);
+    }
+
+    pub(super) fn get(key: &str) -> Option<Vec<u8>> {
+        let Ok(c_key) = CString::new(key) else {
+            return None;
+        };
+        let mut len: usize = 0;
+        let ptr = unsafe { rustudio_ios_keychain_get(c_key.as_ptr(), &mut len) };
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let out = slice.to_vec();
+        unsafe { rustudio_ios_keychain_free(ptr, len) };
+        Some(out)
+    }
+
+    pub(super) fn set(key: &str, data: &[u8]) -> Result<(), i32> {
+        let Ok(c_key) = CString::new(key) else {
+            return Err(-1);
+        };
+        let status = unsafe { rustudio_ios_keychain_set(c_key.as_ptr(), data.as_ptr(), data.len()) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status)
+        }
+    }
+
+    pub(super) fn delete(key: &str) -> Result<(), i32> {
+        let Ok(c_key) = CString::new(key) else {
+            return Ok(());
+        };
+        let status = unsafe { rustudio_ios_keychain_delete(c_key.as_ptr()) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status)
+        }
+    }
+}
+
 /// The secret stored for `user` under service `rustudio`, if any. Raw
 /// bytes, so Windows (which stores a password as UTF-16) fits twice as much.
 #[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
+pub fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
     let path = local_secret_path(user);
     load_with_fallback(
         || raw_entry(user).and_then(|e| e.get_secret()),
@@ -232,7 +284,7 @@ pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
 }
 
 #[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
+pub fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     let path = local_secret_path(user);
     save_with_fallback(
         secret,
@@ -243,7 +295,7 @@ pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
 }
 
 #[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-pub(crate) fn delete(user: &str) -> Result<()> {
+pub fn delete(user: &str) -> Result<()> {
     let path = local_secret_path(user);
     delete_with_fallback(
         || raw_entry(user).and_then(|e| e.delete_credential()),
@@ -252,7 +304,7 @@ pub(crate) fn delete(user: &str) -> Result<()> {
 }
 
 #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
-pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
+pub fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
     match raw_entry(user).and_then(|e| e.get_secret()) {
         Ok(v) => Ok(Some((v, StorageBackend::Keyring))),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -261,7 +313,7 @@ pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
 }
 
 #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
-pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
+pub fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     raw_entry(user)
         .and_then(|e| e.set_secret(secret))
         .map_err(|e| Error(keyring_error_detail(&e)))?;
@@ -269,15 +321,57 @@ pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
 }
 
 #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
-pub(crate) fn delete(user: &str) -> Result<()> {
+pub fn delete(user: &str) -> Result<()> {
     match raw_entry(user).and_then(|e| e.delete_credential()) {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(Error(keyring_error_detail(&e))),
     }
 }
 
-#[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
-pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
+#[cfg(all(not(test), target_os = "ios"))]
+pub fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
+    if let Some(v) = ios_keychain::get(user) {
+        return Ok(Some((v, StorageBackend::Keyring)));
+    }
+    // Migrate legacy iOS file-based secret into Keychain if present.
+    let p = mobile_secret_path(user);
+    match std::fs::read(&p) {
+        Ok(v) => {
+            if ios_keychain::set(user, &v).is_ok() {
+                let _ = std::fs::remove_file(&p);
+                return Ok(Some((v, StorageBackend::Keyring)));
+            }
+            Ok(Some((v, StorageBackend::LocalFile)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(all(not(test), target_os = "ios"))]
+pub fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
+    let p = mobile_secret_path(user);
+    match ios_keychain::set(user, secret) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&p);
+            Ok(StorageBackend::Keyring)
+        }
+        Err(status) => {
+            Err(Error(format!("iOS Keychain error (OSStatus {status})")))
+        }
+    }
+}
+
+#[cfg(all(not(test), target_os = "ios"))]
+pub fn delete(user: &str) -> Result<()> {
+    let p = mobile_secret_path(user);
+    let _ = std::fs::remove_file(&p);
+    ios_keychain::delete(user)
+        .map_err(|status| Error(format!("iOS Keychain delete error (OSStatus {status})")))
+}
+
+#[cfg(all(not(test), target_os = "android"))]
+pub fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
     let p = mobile_secret_path(user);
     match std::fs::read(&p) {
         Ok(v) => Ok(Some((v, StorageBackend::Keyring))),
@@ -286,8 +380,8 @@ pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
     }
 }
 
-#[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
-pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
+#[cfg(all(not(test), target_os = "android"))]
+pub fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     use std::os::unix::fs::PermissionsExt;
     let p = mobile_secret_path(user);
     if let Some(dir) = p.parent() {
@@ -298,8 +392,8 @@ pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     Ok(StorageBackend::Keyring)
 }
 
-#[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
-pub(crate) fn delete(user: &str) -> Result<()> {
+#[cfg(all(not(test), target_os = "android"))]
+pub fn delete(user: &str) -> Result<()> {
     let p = mobile_secret_path(user);
     match std::fs::remove_file(&p) {
         Ok(()) => Ok(()),
@@ -317,18 +411,18 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
+pub fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
     Ok(MEMORY.with(|m| m.borrow().get(user).cloned()).map(|v| (v, StorageBackend::Keyring)))
 }
 
 #[cfg(test)]
-pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
+pub fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     MEMORY.with(|m| m.borrow_mut().insert(user.to_string(), secret.to_vec()));
     Ok(StorageBackend::Keyring)
 }
 
 #[cfg(test)]
-pub(crate) fn delete(user: &str) -> Result<()> {
+pub fn delete(user: &str) -> Result<()> {
     MEMORY.with(|m| m.borrow_mut().remove(user));
     Ok(())
 }

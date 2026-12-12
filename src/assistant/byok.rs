@@ -16,6 +16,17 @@ use rustudio_account::assistant::{
     ApiMessage, ContentBlock, StreamEvent, StreamMetadata, ToolDefinition,
 };
 
+use super::compaction::CompactionConfig;
+use super::oauth;
+use super::providers::{
+    self, ApiProtocol, AuthMethod, CustomProviderConfig, ModelConfig,
+};
+use super::responses::{self, ResponsesInputMessage, ResponsesOutputEvent, ResponsesSseDecoder};
+use super::secrets;
+use super::thinking::{self, ThinkingCapabilities, ThinkingLevel};
+
+pub type TurnEvent = ResponsesOutputEvent;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssistantProvider {
@@ -56,6 +67,15 @@ impl AssistantProvider {
         }
     }
 
+    pub fn builtin_id(self) -> &'static str {
+        match self {
+            Self::Roblox => "roblox",
+            Self::Anthropic => "anthropic",
+            Self::OpenAI => "openai",
+            Self::Gemini => "gemini",
+        }
+    }
+
     pub fn is_byok(self) -> bool {
         !matches!(self, Self::Roblox)
     }
@@ -73,6 +93,14 @@ pub struct ModelOption {
 /// Best-known context window (tokens) for a provider + model ID when `/models` does not report one.
 pub fn known_context_window(provider: AssistantProvider, model: &str) -> u64 {
     let m = model.trim().to_ascii_lowercase();
+    let dash = m.replace('.', "-");
+    if dash.contains("gpt-6-1-sol")
+        || dash.contains("gpt-6-sol")
+        || dash.contains("gpt-6-luna")
+        || dash.contains("gpt-6-astra")
+    {
+        return 1_050_000;
+    }
     match provider {
         AssistantProvider::Roblox => 128_000,
         AssistantProvider::Anthropic => {
@@ -121,22 +149,41 @@ pub fn known_context_window(provider: AssistantProvider, model: &str) -> u64 {
     }
 }
 
+fn default_v1() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ByokConfig {
+    #[serde(default = "default_v1")]
+    pub version: u32,
     pub provider: AssistantProvider,
+    // Legacy plaintext key fields: accepted on deserialization ONLY for automatic migration
+    // into `secrets.rs` (OS Keychain / Keyring / 0o600 secret store), and NEVER written back.
+    #[serde(default, skip_serializing)]
     pub anthropic_api_key: String,
     pub anthropic_model: String,
+    #[serde(default, skip_serializing)]
     pub openai_api_key: String,
     pub openai_model: String,
     pub openai_base_url: String,
+    #[serde(default, skip_serializing)]
     pub gemini_api_key: String,
     pub gemini_model: String,
+
+    // Schema v2 fields
+    pub providers: Vec<CustomProviderConfig>,
+    pub active_provider_id: Option<String>,
+    pub active_model_id: Option<String>,
+    pub default_thinking: ThinkingLevel,
+    pub compaction: CompactionConfig,
 }
 
 impl Default for ByokConfig {
     fn default() -> Self {
         Self {
+            version: 2,
             provider: AssistantProvider::Roblox,
             anthropic_api_key: String::new(),
             anthropic_model: String::new(),
@@ -145,12 +192,315 @@ impl Default for ByokConfig {
             openai_base_url: "https://api.openai.com/v1".into(),
             gemini_api_key: String::new(),
             gemini_model: String::new(),
+            providers: providers::default_providers(),
+            active_provider_id: None,
+            active_model_id: None,
+            default_thinking: ThinkingLevel::Medium,
+            compaction: CompactionConfig::default(),
         }
     }
 }
 
 impl ByokConfig {
+    /// Migrates v1 plaintext keys into OS secret storage and normalizes v2 provider list.
+    /// Returns `true` if any migration change was performed and config should be re-saved.
+    pub fn migrate_and_normalize(&mut self) -> bool {
+        let mut changed = false;
+
+        let legacy_pairs = [
+            ("anthropic", std::mem::take(&mut self.anthropic_api_key)),
+            ("openai", std::mem::take(&mut self.openai_api_key)),
+            ("gemini", std::mem::take(&mut self.gemini_api_key)),
+        ];
+        for (pid, key) in legacy_pairs {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                if secrets::get_provider_key(pid).is_none() {
+                    let _ = secrets::set_provider_key(pid, trimmed);
+                }
+                changed = true;
+            }
+        }
+
+        for def in providers::default_providers() {
+            if !self.providers.iter().any(|p| p.id == def.id) {
+                self.providers.push(def);
+                changed = true;
+            }
+        }
+
+        if self.version < 2 {
+            changed = true;
+            let oai_base = self.openai_base_url.trim();
+            if !oai_base.is_empty() {
+                if let Some(p) = self.providers.iter_mut().find(|p| p.id == "openai") {
+                    let stripped = providers::strip_v1_suffix(oai_base);
+                    if !stripped.is_empty() {
+                        p.base_url = stripped;
+                        p.append_v1 = oai_base.trim_end_matches('/').ends_with("/v1")
+                            || oai_base.trim_end_matches('/').ends_with("/V1")
+                            || !oai_base.contains("/v");
+                    }
+                    if !self.openai_model.trim().is_empty() && p.default_model_id.is_empty() {
+                        p.default_model_id = self.openai_model.trim().to_string();
+                    }
+                }
+            }
+            if !self.anthropic_model.trim().is_empty() {
+                if let Some(p) = self.providers.iter_mut().find(|p| p.id == "anthropic") {
+                    if p.default_model_id.is_empty() {
+                        p.default_model_id = self.anthropic_model.trim().to_string();
+                    }
+                }
+            }
+            if !self.gemini_model.trim().is_empty() {
+                if let Some(p) = self.providers.iter_mut().find(|p| p.id == "gemini") {
+                    if p.default_model_id.is_empty() {
+                        p.default_model_id = self.gemini_model.trim().to_string();
+                    }
+                }
+            }
+            if self.provider != AssistantProvider::Roblox && self.active_provider_id.is_none() {
+                self.active_provider_id = Some(self.provider.builtin_id().into());
+                let m = match self.provider {
+                    AssistantProvider::Anthropic => self.anthropic_model.trim().to_string(),
+                    AssistantProvider::OpenAI => self.openai_model.trim().to_string(),
+                    AssistantProvider::Gemini => self.gemini_model.trim().to_string(),
+                    AssistantProvider::Roblox => String::new(),
+                };
+                if !m.is_empty() {
+                    self.active_model_id = Some(m);
+                }
+            }
+            self.version = 2;
+        }
+
+        // Normalize compaction settings
+        let norm_comp = self.compaction.clone().normalized();
+        if norm_comp != self.compaction {
+            self.compaction = norm_comp;
+            changed = true;
+        }
+
+        // Ensure custom providers have unique, normalized IDs
+        for p in &mut self.providers {
+            if p.default_model_id.is_empty() {
+                if let Some(first) = p.models.first() {
+                    p.default_model_id = first.id.clone();
+                }
+            }
+        }
+
+        changed
+    }
+
+    pub fn from_json_with_migration(raw: &str) -> (Self, bool) {
+        let mut cfg: Self = serde_json::from_str(raw).unwrap_or_default();
+        let migrated = cfg.migrate_and_normalize();
+        (cfg, migrated)
+    }
+
+    pub fn is_roblox_active(&self) -> bool {
+        match self.active_provider_id.as_deref() {
+            Some("roblox") => true,
+            Some(id) if !id.trim().is_empty() => false,
+            _ => !self.provider.is_byok(),
+        }
+    }
+
+    pub fn effective_active_provider_id(&self) -> Option<&str> {
+        if let Some(id) = self.active_provider_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if id == "roblox" {
+                None
+            } else {
+                Some(id)
+            }
+        } else if self.provider.is_byok() {
+            Some(self.provider.builtin_id())
+        } else {
+            None
+        }
+    }
+
+    pub fn find_provider(&self, id: &str) -> Option<&CustomProviderConfig> {
+        let target = id.trim();
+        self.providers.iter().find(|p| p.id == target)
+    }
+
+    pub fn find_provider_mut(&mut self, id: &str) -> Option<&mut CustomProviderConfig> {
+        let target = id.trim();
+        self.providers.iter_mut().find(|p| p.id == target)
+    }
+
+    pub fn active_provider_cfg(&self) -> Option<&CustomProviderConfig> {
+        let pid = self.effective_active_provider_id()?;
+        self.find_provider(pid)
+    }
+
+    pub fn resolve_provider_and_model(
+        &self,
+        override_provider_id: Option<&str>,
+        override_model_id: Option<&str>,
+    ) -> Option<(CustomProviderConfig, String)> {
+        if override_provider_id == Some("roblox") {
+            return None;
+        }
+        let pid = override_provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.effective_active_provider_id())?;
+        let p = self.find_provider(pid)?.clone();
+        let model = override_model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if self.effective_active_provider_id() == Some(pid) {
+                    self.active_model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let dm = p.default_model_id.trim();
+                (!dm.is_empty()).then(|| dm.to_string())
+            })
+            .or_else(|| p.models.first().map(|m| m.id.clone()))
+            .or_else(|| {
+                let legacy = match pid {
+                    "anthropic" => self.anthropic_model.trim(),
+                    "openai" => self.openai_model.trim(),
+                    "gemini" => self.gemini_model.trim(),
+                    _ => "",
+                };
+                (!legacy.is_empty()).then(|| legacy.to_string())
+            })
+            .unwrap_or_default();
+        Some((p, model))
+    }
+
+    pub fn select_active(&mut self, provider_id: Option<&str>, model_id: Option<&str>) {
+        match provider_id.map(str::trim).filter(|s| !s.is_empty() && *s != "roblox") {
+            None => {
+                self.provider = AssistantProvider::Roblox;
+                self.active_provider_id = None;
+                self.active_model_id = None;
+            }
+            Some(pid) => {
+                self.active_provider_id = Some(pid.to_string());
+                self.provider = match pid {
+                    "anthropic" => AssistantProvider::Anthropic,
+                    "gemini" => AssistantProvider::Gemini,
+                    _ => match self.find_provider(pid).map(|p| p.protocol) {
+                        Some(ApiProtocol::AnthropicMessages) => AssistantProvider::Anthropic,
+                        Some(ApiProtocol::Gemini) => AssistantProvider::Gemini,
+                        _ => AssistantProvider::OpenAI,
+                    },
+                };
+                if let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    self.active_model_id = Some(mid.to_string());
+                    if let Some(p) = self.find_provider_mut(pid) {
+                        p.default_model_id = mid.to_string();
+                    }
+                    match pid {
+                        "anthropic" => self.anthropic_model = mid.to_string(),
+                        "openai" => self.openai_model = mid.to_string(),
+                        "gemini" => self.gemini_model = mid.to_string(),
+                        _ => {}
+                    }
+                } else {
+                    self.active_model_id = self
+                        .find_provider(pid)
+                        .map(|p| p.default_model_id.clone())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+        }
+    }
+
+    pub fn upsert_provider(&mut self, cfg: CustomProviderConfig) {
+        if let Some(existing) = self.providers.iter_mut().find(|p| p.id == cfg.id) {
+            *existing = cfg;
+        } else {
+            self.providers.push(cfg);
+        }
+    }
+
+    pub fn remove_custom_provider(&mut self, id: &str) -> bool {
+        let is_builtin = self
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .is_none_or(|p| p.builtin);
+        if is_builtin {
+            return false;
+        }
+        let before = self.providers.len();
+        self.providers.retain(|p| p.id != id);
+        if self.active_provider_id.as_deref() == Some(id) {
+            self.select_active(None, None);
+        }
+        let _ = secrets::delete_provider_key(id);
+        self.providers.len() != before
+    }
+
+    pub fn merge_discovered_models(&mut self, provider_id: &str, discovered: Vec<ModelConfig>) {
+        if let Some(p) = self.find_provider_mut(provider_id) {
+            p.models = providers::merge_discovered_models(&p.models, discovered);
+            if p.default_model_id.trim().is_empty() {
+                if let Some(first) = p.models.first() {
+                    p.default_model_id = first.id.clone();
+                }
+            }
+        }
+    }
+
+    pub fn effective_active_model_id(&self) -> String {
+        if let Some((_, m)) = self.resolve_provider_and_model(None, None) {
+            if !m.is_empty() {
+                return m;
+            }
+        }
+        self.active_model().to_string()
+    }
+
+    pub fn active_model_config(&self) -> ModelConfig {
+        if let Some((p, m)) = self.resolve_provider_and_model(None, None) {
+            p.effective_model_config(&m)
+        } else {
+            ModelConfig {
+                id: "auto".into(),
+                display_name: "Roblox Auto".into(),
+                context_window: 128_000,
+                max_output_tokens: 16_384,
+                ..Default::default()
+            }
+        }
+    }
+
+    pub fn active_thinking_capabilities(&self) -> ThinkingCapabilities {
+        if let Some((p, m)) = self.resolve_provider_and_model(None, None) {
+            p.thinking_capabilities(&m)
+        } else {
+            ThinkingCapabilities::none()
+        }
+    }
+
     pub fn active_model(&self) -> &str {
+        if let Some(id) = self.active_provider_id.as_deref().filter(|s| *s != "roblox") {
+            if let Some(m) = self.active_model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return m;
+            }
+            if let Some(p) = self.find_provider(id) {
+                if !p.default_model_id.trim().is_empty() {
+                    return p.default_model_id.trim();
+                }
+            }
+        }
         match self.provider {
             AssistantProvider::Roblox => "auto",
             AssistantProvider::Anthropic => self.anthropic_model.trim(),
@@ -162,13 +512,44 @@ impl ByokConfig {
     pub fn model_for(&self, provider: AssistantProvider) -> &str {
         match provider {
             AssistantProvider::Roblox => "auto",
-            AssistantProvider::Anthropic => self.anthropic_model.trim(),
-            AssistantProvider::OpenAI => self.openai_model.trim(),
-            AssistantProvider::Gemini => self.gemini_model.trim(),
+            AssistantProvider::Anthropic => {
+                if !self.anthropic_model.trim().is_empty() {
+                    self.anthropic_model.trim()
+                } else {
+                    self.find_provider("anthropic")
+                        .map(|p| p.default_model_id.trim())
+                        .unwrap_or("")
+                }
+            }
+            AssistantProvider::OpenAI => {
+                if !self.openai_model.trim().is_empty() {
+                    self.openai_model.trim()
+                } else {
+                    self.find_provider("openai")
+                        .map(|p| p.default_model_id.trim())
+                        .unwrap_or("")
+                }
+            }
+            AssistantProvider::Gemini => {
+                if !self.gemini_model.trim().is_empty() {
+                    self.gemini_model.trim()
+                } else {
+                    self.find_provider("gemini")
+                        .map(|p| p.default_model_id.trim())
+                        .unwrap_or("")
+                }
+            }
         }
     }
 
     pub fn set_model_for(&mut self, provider: AssistantProvider, model: String) {
+        let id = provider.builtin_id();
+        if let Some(p) = self.find_provider_mut(id) {
+            p.default_model_id = model.clone();
+        }
+        if self.effective_active_provider_id() == Some(id) {
+            self.active_model_id = Some(model.clone());
+        }
         match provider {
             AssistantProvider::Roblox => {}
             AssistantProvider::Anthropic => self.anthropic_model = model,
@@ -186,9 +567,7 @@ impl ByokConfig {
                     return true;
                 }
                 let base = self.openai_base_url.trim().to_ascii_lowercase();
-                base.starts_with("http://localhost")
-                    || base.starts_with("http://127.0.0.1")
-                    || base.starts_with("http://[::1]")
+                secrets::is_loopback_url(&base)
             }
             other => self.effective_api_key(other).is_some(),
         }
@@ -196,19 +575,42 @@ impl ByokConfig {
 
     /// Stable fingerprint of a provider's credentials + endpoint, used to detect key edits.
     pub fn credential_fingerprint(&self, provider: AssistantProvider) -> String {
-        let key = self.effective_api_key(provider).unwrap_or_default();
-        if provider == AssistantProvider::OpenAI {
-            format!("{}|{}", self.openai_base_url.trim(), key.len())
-                + &key.chars().rev().take(8).collect::<String>()
-        } else {
-            format!("{}|{}", key.len(), key.chars().rev().take(8).collect::<String>())
-        }
+        self.credential_fingerprint_for(provider.builtin_id())
     }
 
-    /// Returns the effective API key for `provider` (saved config, or env var fallback on native).
+    pub fn credential_fingerprint_for(&self, provider_id: &str) -> String {
+        if let Some(p) = self.find_provider(provider_id) {
+            let auth_part = match &p.auth_method {
+                AuthMethod::OpenAiChatGptOAuth => oauth::load_openai_session()
+                    .map(|s| format!("oauth:{}", s.expires_at_epoch_secs))
+                    .unwrap_or_else(|| "oauth:none".into()),
+                _ => {
+                    let key = p.effective_api_key().unwrap_or_default();
+                    let tail: String = key.chars().rev().take(6).collect();
+                    format!("key:{}:{tail}", key.len())
+                }
+            };
+            return format!(
+                "{}|{}|{:?}|{}",
+                p.base_url.trim(),
+                p.append_v1,
+                p.protocol,
+                auth_part
+            );
+        }
+        String::new()
+    }
+
+    /// Returns the effective API key for `provider` (OS secret store -> legacy in-memory -> env var).
     pub fn effective_api_key(&self, provider: AssistantProvider) -> Option<String> {
+        if provider == AssistantProvider::Roblox {
+            return None;
+        }
+        if let Some(k) = secrets::get_provider_key(provider.builtin_id()) {
+            return Some(k);
+        }
         let saved = match provider {
-            AssistantProvider::Roblox => return None,
+            AssistantProvider::Roblox => "",
             AssistantProvider::Anthropic => self.anthropic_api_key.trim(),
             AssistantProvider::OpenAI => self.openai_api_key.trim(),
             AssistantProvider::Gemini => self.gemini_api_key.trim(),
@@ -237,30 +639,36 @@ impl ByokConfig {
         false
     }
 
-    /// Whether the active BYOK provider has credentials and a selected model.
+    /// Whether the active BYOK/OAuth provider has credentials and a selected model.
     pub fn is_byok_ready(&self) -> bool {
-        self.provider.is_byok()
-            && self.has_credentials_for(self.provider)
-            && !self.active_model().is_empty()
+        self.is_active_ready(oauth::load_openai_session().is_some())
+    }
+
+    pub fn is_active_ready(&self, oauth_signed_in: bool) -> bool {
+        if let Some((p, m)) = self.resolve_provider_and_model(None, None) {
+            return p.enabled && p.has_credentials(oauth_signed_in) && !m.trim().is_empty();
+        }
+        false
     }
 
     pub fn short_pill_label(&self) -> String {
-        match self.provider {
-            AssistantProvider::Roblox => "Roblox".into(),
-            prov => {
-                let m = self.active_model();
-                if m.is_empty() {
-                    return format!("Select {} model", prov.label());
-                }
-                let tail = m.rsplit('/').next().unwrap_or(m);
-                if tail.chars().count() > 24 {
-                    let mut s: String = tail.chars().take(23).collect();
-                    s.push('…');
-                    s
-                } else {
-                    tail.to_string()
-                }
-            }
+        if self.is_roblox_active() {
+            return "Roblox".into();
+        }
+        let (p_label, m) = match self.resolve_provider_and_model(None, None) {
+            Some((p, m)) => (p.effective_display_name().to_string(), m),
+            None => (self.provider.label().to_string(), self.active_model().to_string()),
+        };
+        if m.trim().is_empty() {
+            return format!("Select {p_label} model");
+        }
+        let tail = m.rsplit('/').next().unwrap_or(m.trim());
+        if tail.chars().count() > 24 {
+            let mut s: String = tail.chars().take(23).collect();
+            s.push('…');
+            s
+        } else {
+            tail.to_string()
         }
     }
 
@@ -270,22 +678,35 @@ impl ByokConfig {
             let Some(p) = config_path() else {
                 return Self::default();
             };
-            let Ok(raw) = std::fs::read_to_string(p) else {
+            let Ok(raw) = std::fs::read_to_string(&p) else {
                 return Self::default();
             };
-            serde_json::from_str(&raw).unwrap_or_default()
+            let (cfg, migrated) = Self::from_json_with_migration(&raw);
+            if migrated {
+                cfg.save();
+            }
+            cfg
         }
         #[cfg(target_arch = "wasm32")]
         {
             let Some(raw) = rustudio_account::store::load_str("rustudio_assistant_byok_v1") else {
                 return Self::default();
             };
-            serde_json::from_str(&raw).unwrap_or_default()
+            let (cfg, migrated) = Self::from_json_with_migration(&raw);
+            if migrated {
+                cfg.save();
+            }
+            cfg
         }
     }
 
     pub fn save(&self) {
-        let Ok(json_str) = serde_json::to_string_pretty(self) else {
+        let mut copy = self.clone();
+        copy.version = 2;
+        copy.anthropic_api_key.clear();
+        copy.openai_api_key.clear();
+        copy.gemini_api_key.clear();
+        let Ok(json_str) = serde_json::to_string_pretty(&copy) else {
             return;
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -337,11 +758,253 @@ pub fn build_byok_system_prompt(plan_mode: bool) -> String {
 // Provider Request Builders
 // ---------------------------------------------------------------------------
 
-struct PreparedRequest {
-    url: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    model_name: String,
+pub struct PreparedRequest {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub model_name: String,
+    pub protocol: ApiProtocol,
+    pub base_url: String,
+    pub streaming: bool,
+    pub include_thinking: bool,
+    pub secrets_to_redact: Vec<String>,
+}
+
+fn validate_single_custom_auth_header(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || !trimmed.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+    {
+        return Err(format!("Invalid auth header name '{trimmed}'."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_auth_and_custom_headers(
+    provider: &CustomProviderConfig,
+    request_url: &str,
+    legacy_key_override: Option<&str>,
+) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+    let validated_base = secrets::validate_base_url(&provider.base_url)?;
+    if !secrets::credential_host_matches(&validated_base, request_url) {
+        return Err("Refusing request: resolved URL origin does not match configured base URL.".into());
+    }
+    let validated_custom = secrets::validate_custom_headers(&provider.custom_headers)?;
+
+    let mut headers = vec![("Content-Type".into(), "application/json".into())];
+    let mut secrets_to_redact = Vec::new();
+
+    let key_opt = provider
+        .effective_api_key()
+        .or_else(|| legacy_key_override.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+
+    match &provider.auth_method {
+        AuthMethod::OpenAiChatGptOAuth => {
+            let sess = oauth::ensure_valid_access_token()?;
+            headers.push(("Authorization".into(), format!("Bearer {}", sess.access_token)));
+            secrets_to_redact.push(sess.access_token);
+            if let Some(rt) = sess.refresh_token {
+                secrets_to_redact.push(rt);
+            }
+            if let Some(id) = sess.id_token {
+                secrets_to_redact.push(id);
+            }
+        }
+        AuthMethod::BearerApiKey => {
+            if let Some(k) = key_opt {
+                headers.push(("Authorization".into(), format!("Bearer {k}")));
+                secrets_to_redact.push(k);
+            } else if !secrets::is_loopback_url(&validated_base) {
+                return Err(format!(
+                    "Missing API key for '{}'. Open AI Settings -> Providers to add it.",
+                    provider.effective_display_name()
+                ));
+            }
+        }
+        AuthMethod::AnthropicApiKey => {
+            let k = key_opt.ok_or_else(|| {
+                format!(
+                    "Missing Anthropic API key for '{}'. Open AI Settings -> Providers to add it.",
+                    provider.effective_display_name()
+                )
+            })?;
+            headers.push(("x-api-key".into(), k.clone()));
+            headers.push(("anthropic-version".into(), "2023-06-01".into()));
+            #[cfg(target_arch = "wasm32")]
+            headers.push(("anthropic-dangerous-direct-browser-access".into(), "true".into()));
+            secrets_to_redact.push(k);
+        }
+        AuthMethod::GeminiApiKey => {
+            let k = key_opt.ok_or_else(|| {
+                format!(
+                    "Missing Gemini API key for '{}'. Open AI Settings -> Providers to add it.",
+                    provider.effective_display_name()
+                )
+            })?;
+            headers.push(("x-goog-api-key".into(), k.clone()));
+            secrets_to_redact.push(k);
+        }
+        AuthMethod::CustomHeader(hdr_name) => {
+            let clean_hdr = validate_single_custom_auth_header(hdr_name)?;
+            let k = key_opt.ok_or_else(|| {
+                format!(
+                    "Missing credential for custom header '{}' on '{}'.",
+                    clean_hdr,
+                    provider.effective_display_name()
+                )
+            })?;
+            headers.push((clean_hdr, k.clone()));
+            secrets_to_redact.push(k);
+        }
+        AuthMethod::None => {}
+    }
+
+    for (k, v) in validated_custom {
+        if v.len() >= 8 {
+            secrets_to_redact.push(v.clone());
+        }
+        headers.push((k, v));
+    }
+
+    Ok((headers, secrets_to_redact))
+}
+
+pub fn prepare_request_for_provider(
+    provider: &CustomProviderConfig,
+    model_id: &str,
+    system: &str,
+    messages: &[ResponsesInputMessage],
+    tools: &[ToolDefinition],
+    requested_thinking: ThinkingLevel,
+    legacy_key_override: Option<&str>,
+) -> Result<PreparedRequest, String> {
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return Err(format!(
+            "No model selected for '{}'.",
+            provider.effective_display_name()
+        ));
+    }
+
+    let model_cfg = provider.effective_model_config(model_id);
+    let caps = provider.thinking_capabilities(model_id);
+    let resolved_thinking = thinking::resolve_thinking_level(requested_thinking, &caps);
+    let include_thinking = resolved_thinking.is_some_and(ThinkingLevel::is_active);
+    let streaming = model_cfg.supports_streaming;
+
+    let mut url = provider.generation_url(model_id);
+    if provider.protocol == ApiProtocol::Gemini && !streaming {
+        url = url.replace(":streamGenerateContent?alt=sse", ":generateContent");
+    }
+
+    let (headers, secrets_to_redact) =
+        build_auth_and_custom_headers(provider, &url, legacy_key_override)?;
+
+    let body = match provider.protocol {
+        ApiProtocol::OpenAiResponses => {
+            let effective_tools: &[ToolDefinition] =
+                if model_cfg.supports_tools { tools } else { &[] };
+            let mut b = responses::build_responses_request(
+                provider,
+                &model_cfg,
+                system,
+                messages,
+                effective_tools,
+                requested_thinking,
+                None,
+            );
+            if !streaming {
+                b["stream"] = json!(false);
+            }
+            b
+        }
+        ApiProtocol::OpenAiChatCompletions => {
+            let api_msgs: Vec<ApiMessage> = messages
+                .iter()
+                .map(|m| ApiMessage {
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                })
+                .collect();
+            let effective_tools: &[ToolDefinition] =
+                if model_cfg.supports_tools { tools } else { &[] };
+            let mut b = build_openai_body(model_id, system, &api_msgs, effective_tools);
+            thinking::apply_openai_chat_thinking(&mut b, &provider.base_url, resolved_thinking, &caps);
+            if !streaming {
+                b["stream"] = json!(false);
+                if let Some(obj) = b.as_object_mut() {
+                    obj.remove("stream_options");
+                }
+            }
+            b
+        }
+        ApiProtocol::AnthropicMessages => {
+            let api_msgs: Vec<ApiMessage> = messages
+                .iter()
+                .map(|m| ApiMessage {
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                })
+                .collect();
+            let effective_tools: &[ToolDefinition] =
+                if model_cfg.supports_tools { tools } else { &[] };
+            let max_tokens = model_cfg.max_output_tokens.max(8_192);
+            let mut b = build_anthropic_body(model_id, system, &api_msgs, effective_tools);
+            b["max_tokens"] = json!(max_tokens);
+            if !streaming {
+                b["stream"] = json!(false);
+            }
+            thinking::apply_anthropic_thinking(&mut b, model_id, resolved_thinking, max_tokens);
+            b
+        }
+        ApiProtocol::Gemini => {
+            let api_msgs: Vec<ApiMessage> = messages
+                .iter()
+                .map(|m| ApiMessage {
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                })
+                .collect();
+            let effective_tools: &[ToolDefinition] =
+                if model_cfg.supports_tools { tools } else { &[] };
+            let mut b = build_gemini_body(system, &api_msgs, effective_tools);
+            thinking::apply_gemini_thinking(&mut b, model_id, resolved_thinking);
+            b
+        }
+    };
+
+    Ok(PreparedRequest {
+        url,
+        headers,
+        body: serde_json::to_vec(&body).map_err(|e| e.to_string())?,
+        model_name: model_id.to_string(),
+        protocol: provider.protocol,
+        base_url: provider.base_url.clone(),
+        streaming,
+        include_thinking,
+        secrets_to_redact,
+    })
 }
 
 fn prepare_request(
@@ -350,69 +1013,25 @@ fn prepare_request(
     messages: &[ApiMessage],
     tools: &[ToolDefinition],
 ) -> Result<PreparedRequest, String> {
-    let model = cfg.active_model().to_string();
-    match cfg.provider {
-        AssistantProvider::Roblox => Err("BYOK request called with Roblox provider".into()),
-        AssistantProvider::Anthropic => {
-            let api_key = cfg
-                .effective_api_key(AssistantProvider::Anthropic)
-                .ok_or("Missing Anthropic API key. Open Assistant settings to add it.")?;
-            let body = build_anthropic_body(&model, system, messages, tools);
-            #[allow(unused_mut)]
-            let mut headers = vec![
-                ("x-api-key".into(), api_key),
-                ("anthropic-version".into(), "2023-06-01".into()),
-                ("content-type".into(), "application/json".into()),
-            ];
-            #[cfg(target_arch = "wasm32")]
-            headers.push(("anthropic-dangerous-direct-browser-access".into(), "true".into()));
-            Ok(PreparedRequest {
-                url: "https://api.anthropic.com/v1/messages".into(),
-                headers,
-                body: serde_json::to_vec(&body).map_err(|e| e.to_string())?,
-                model_name: model,
-            })
-        }
-        AssistantProvider::OpenAI => {
-            let api_key = cfg.effective_api_key(AssistantProvider::OpenAI);
-            let base = cfg.openai_base_url.trim().trim_end_matches('/');
-            let base = if base.is_empty() {
-                "https://api.openai.com/v1"
-            } else {
-                base
-            };
-            let body = build_openai_body(&model, system, messages, tools);
-            #[allow(unused_mut)]
-            let mut headers = vec![("Content-Type".into(), "application/json".into())];
-            if let Some(k) = api_key {
-                headers.push(("Authorization".into(), format!("Bearer {k}")));
-            }
-            Ok(PreparedRequest {
-                url: format!("{base}/chat/completions"),
-                headers,
-                body: serde_json::to_vec(&body).map_err(|e| e.to_string())?,
-                model_name: model,
-            })
-        }
-        AssistantProvider::Gemini => {
-            let api_key = cfg
-                .effective_api_key(AssistantProvider::Gemini)
-                .ok_or("Missing Google Gemini API key. Open Assistant settings to add it.")?;
-            let body = build_gemini_body(system, messages, tools);
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
-            );
-            Ok(PreparedRequest {
-                url,
-                headers: vec![
-                    ("x-goog-api-key".into(), api_key),
-                    ("Content-Type".into(), "application/json".into()),
-                ],
-                body: serde_json::to_vec(&body).map_err(|e| e.to_string())?,
-                model_name: model,
-            })
-        }
-    }
+    let Some((provider, model_id)) = cfg.resolve_provider_and_model(None, None) else {
+        return Err("BYOK request called with Roblox provider".into());
+    };
+    let legacy_key = match provider.id.as_str() {
+        "anthropic" => (!cfg.anthropic_api_key.trim().is_empty()).then_some(cfg.anthropic_api_key.as_str()),
+        "openai" => (!cfg.openai_api_key.trim().is_empty()).then_some(cfg.openai_api_key.as_str()),
+        "gemini" => (!cfg.gemini_api_key.trim().is_empty()).then_some(cfg.gemini_api_key.as_str()),
+        _ => None,
+    };
+    let r_msgs: Vec<ResponsesInputMessage> = messages.iter().map(Into::into).collect();
+    prepare_request_for_provider(
+        &provider,
+        &model_id,
+        system,
+        &r_msgs,
+        tools,
+        cfg.default_thinking,
+        legacy_key,
+    )
 }
 
 fn build_anthropic_body(
@@ -1301,6 +1920,197 @@ impl SseDecoder {
 // Native (`ureq`) Streaming Execution
 // ---------------------------------------------------------------------------
 
+fn protocol_to_legacy_provider(p: ApiProtocol) -> AssistantProvider {
+    match p {
+        ApiProtocol::OpenAiChatCompletions | ApiProtocol::OpenAiResponses => AssistantProvider::OpenAI,
+        ApiProtocol::AnthropicMessages => AssistantProvider::Anthropic,
+        ApiProtocol::Gemini => AssistantProvider::Gemini,
+    }
+}
+
+fn emit_redacted_turn_event<F>(
+    mut ev: TurnEvent,
+    redact_refs: &[&str],
+    on_event: &mut F,
+) where
+    F: FnMut(TurnEvent),
+{
+    if let ResponsesOutputEvent::Stream(StreamEvent::Error { message, .. }) = &mut ev {
+        *message = secrets::redact_secrets(message, redact_refs);
+    }
+    on_event(ev);
+}
+
+enum ProtocolDecoder {
+    Responses(ResponsesSseDecoder),
+    Legacy(SseDecoder),
+}
+
+impl ProtocolDecoder {
+    fn from_prepared(prep: &PreparedRequest) -> Self {
+        match prep.protocol {
+            ApiProtocol::OpenAiResponses => Self::Responses(ResponsesSseDecoder::new(
+                prep.model_name.clone(),
+                &prep.base_url,
+                prep.include_thinking,
+                prep.secrets_to_redact.clone(),
+            )),
+            other => Self::Legacy(SseDecoder::new(
+                protocol_to_legacy_provider(other),
+                prep.model_name.clone(),
+            )),
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<TurnEvent> {
+        match self {
+            Self::Responses(d) => d.push_bytes(bytes),
+            Self::Legacy(d) => d.push_bytes(bytes).into_iter().map(ResponsesOutputEvent::Stream).collect(),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<TurnEvent> {
+        match self {
+            Self::Responses(d) => d.finish(),
+            Self::Legacy(d) => d.finish().into_iter().map(ResponsesOutputEvent::Stream).collect(),
+        }
+    }
+}
+
+fn parse_non_streaming_fallback(
+    prep: &PreparedRequest,
+    body: &str,
+) -> Result<Vec<TurnEvent>, String> {
+    if prep.protocol == ApiProtocol::OpenAiResponses {
+        return responses::parse_non_streaming_responses_body(
+            prep.model_name.clone(),
+            &prep.base_url,
+            body,
+            prep.include_thinking,
+        );
+    }
+    let v: J = serde_json::from_str(body)
+        .map_err(|e| format!("Invalid non-streaming {} response JSON: {e}", prep.protocol.short_label()))?;
+    let mut out = vec![ResponsesOutputEvent::Stream(StreamEvent::MessageStart {
+        metadata: StreamMetadata {
+            model_name: Some(prep.model_name.clone()),
+            agentic_mode: Some(false),
+        },
+    })];
+    match prep.protocol {
+        ApiProtocol::OpenAiChatCompletions => {
+            if let Some(msg) = v.pointer("/choices/0/message") {
+                if let Some(text) = msg.get("content").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                    out.push(ResponsesOutputEvent::Stream(StreamEvent::ContentStart {
+                        content_id: 0,
+                        block_type: "text".into(),
+                        tool_id: None,
+                        tool_name: None,
+                        thought_signature: None,
+                    }));
+                    out.push(ResponsesOutputEvent::Stream(StreamEvent::TextDelta {
+                        content_id: 0,
+                        text: text.into(),
+                    }));
+                    out.push(ResponsesOutputEvent::Stream(StreamEvent::ContentEnd { content_id: 0 }));
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(|a| a.as_array()) {
+                    for (idx, tc) in tcs.iter().enumerate() {
+                        let cid = 100 + idx;
+                        let id = tc.get("id").and_then(|s| s.as_str()).unwrap_or("call_0");
+                        let name = tc.pointer("/function/name").and_then(|s| s.as_str()).unwrap_or("");
+                        let args = tc.pointer("/function/arguments").and_then(|s| s.as_str()).unwrap_or("{}");
+                        out.push(ResponsesOutputEvent::Stream(StreamEvent::ContentStart {
+                            content_id: cid,
+                            block_type: "tool_use".into(),
+                            tool_id: Some(id.into()),
+                            tool_name: Some(name.into()),
+                            thought_signature: None,
+                        }));
+                        out.push(ResponsesOutputEvent::Stream(StreamEvent::JsonDelta {
+                            content_id: cid,
+                            json_delta: args.into(),
+                        }));
+                        out.push(ResponsesOutputEvent::Stream(StreamEvent::ContentEnd { content_id: cid }));
+                    }
+                }
+            }
+            if let Some(u) = v.get("usage") {
+                let input_tokens = u.get("prompt_tokens").and_then(|n| n.as_u64());
+                let output_tokens = u.get("completion_tokens").and_then(|n| n.as_u64());
+                let cache_read_tokens = u
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .or_else(|| u.get("prompt_cache_hit_tokens"))
+                    .and_then(|n| n.as_u64())
+                    .filter(|&n| n > 0);
+                if input_tokens.is_some() || output_tokens.is_some() {
+                    out.push(ResponsesOutputEvent::Stream(StreamEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                    }));
+                }
+            }
+        }
+        ApiProtocol::AnthropicMessages => {
+            if let Some(arr) = v.get("content").and_then(|a| a.as_array()) {
+                for (idx, blk) in arr.iter().enumerate() {
+                    match blk.get("type").and_then(|s| s.as_str()).unwrap_or("") {
+                        "text" => {
+                            let text = blk.get("text").and_then(|s| s.as_str()).unwrap_or("");
+                            out.push(ResponsesOutputEvent::Stream(StreamEvent::ContentStart {
+                                content_id: idx,
+                                block_type: "text".into(),
+                                tool_id: None,
+                                tool_name: None,
+                                thought_signature: None,
+                            }));
+                            out.push(ResponsesOutputEvent::Stream(StreamEvent::TextDelta {
+                                content_id: idx,
+                                text: text.into(),
+                            }));
+                            out.push(ResponsesOutputEvent::Stream(StreamEvent::ContentEnd { content_id: idx }));
+                        }
+                        "tool_use" => {
+                            let id = blk.get("id").and_then(|s| s.as_str()).unwrap_or("");
+                            let name = blk.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                            let args = blk
+                                .get("input")
+                                .map(|i| serde_json::to_string(i).unwrap_or_else(|_| "{}".into()))
+                                .unwrap_or_else(|| "{}".into());
+                            out.push(ResponsesOutputEvent::Stream(StreamEvent::ContentStart {
+                                content_id: idx,
+                                block_type: "tool_use".into(),
+                                tool_id: Some(id.into()),
+                                tool_name: Some(name.into()),
+                                thought_signature: None,
+                            }));
+                            out.push(ResponsesOutputEvent::Stream(StreamEvent::JsonDelta {
+                                content_id: idx,
+                                json_delta: args,
+                            }));
+                            out.push(ResponsesOutputEvent::Stream(StreamEvent::ContentEnd { content_id: idx }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ApiProtocol::Gemini | ApiProtocol::OpenAiResponses => {}
+    }
+    let has_tools = out.iter().any(|e| {
+        matches!(
+            e,
+            ResponsesOutputEvent::Stream(StreamEvent::ContentStart { block_type, .. }) if block_type == "tool_use"
+        )
+    });
+    out.push(ResponsesOutputEvent::Stream(StreamEvent::MessageDelta {
+        stop_reason: Some(if has_tools { "tool_use".into() } else { "message_end".into() }),
+    }));
+    out.push(ResponsesOutputEvent::Stream(StreamEvent::MessageStop));
+    Ok(out)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stream_turn_native<F>(
     cfg: &ByokConfig,
@@ -1313,12 +2123,67 @@ pub fn stream_turn_native<F>(
 where
     F: FnMut(StreamEvent),
 {
+    let Some((provider, model_id)) = cfg.resolve_provider_and_model(None, None) else {
+        return Err("BYOK request called with Roblox provider".into());
+    };
+    let legacy_key = match provider.id.as_str() {
+        "anthropic" => (!cfg.anthropic_api_key.trim().is_empty()).then_some(cfg.anthropic_api_key.as_str()),
+        "openai" => (!cfg.openai_api_key.trim().is_empty()).then_some(cfg.openai_api_key.as_str()),
+        "gemini" => (!cfg.gemini_api_key.trim().is_empty()).then_some(cfg.gemini_api_key.as_str()),
+        _ => None,
+    };
+    let r_msgs: Vec<ResponsesInputMessage> = messages.iter().map(Into::into).collect();
+    stream_turn_native_v2(
+        &provider,
+        &model_id,
+        system,
+        &r_msgs,
+        tools,
+        cfg.default_thinking,
+        legacy_key,
+        cancel,
+        |ev| {
+            if let ResponsesOutputEvent::Stream(s) = ev {
+                on_event(s);
+            }
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn stream_turn_native_v2<F>(
+    provider: &CustomProviderConfig,
+    model_id: &str,
+    system: &str,
+    messages: &[ResponsesInputMessage],
+    tools: &[ToolDefinition],
+    thinking: ThinkingLevel,
+    legacy_key_override: Option<&str>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(TurnEvent),
+{
     use std::io::Read;
     use std::sync::atomic::Ordering;
 
-    let prep = prepare_request(cfg, system, messages, tools)?;
+    let prep = prepare_request_for_provider(
+        provider,
+        model_id,
+        system,
+        messages,
+        tools,
+        thinking,
+        legacy_key_override,
+    )?;
+    let redact_refs: Vec<&str> = prep.secrets_to_redact.iter().map(String::as_str).collect();
+    let p_label = provider.effective_display_name();
+
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(300)))
+        .max_redirects(0)
         .http_status_as_error(false)
         .build()
         .new_agent();
@@ -1333,11 +2198,16 @@ where
         for (k, v) in &prep.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req
-            .send(prep.body.as_slice())
-            .map_err(|e| format!("{} request failed: {e}", cfg.provider.label()))?;
+        let resp = req.send(prep.body.as_slice()).map_err(|e| {
+            secrets::redact_secrets(&format!("{p_label} request failed: {e}"), &redact_refs)
+        })?;
 
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(format!(
+                "{p_label} HTTP {status}: automatic redirects are blocked to prevent credential leakage."
+            ));
+        }
         if (200..300).contains(&status) {
             break resp;
         }
@@ -1356,12 +2226,38 @@ where
             }
             continue;
         }
-        let short: String = err_body.trim().chars().take(320).collect();
-        return Err(format!("{} HTTP {status}: {short}", cfg.provider.label()));
+        let short: String = err_body.trim().chars().take(360).collect();
+        return Err(secrets::redact_secrets(
+            &format!("{p_label} HTTP {status}: {short}"),
+            &redact_refs,
+        ));
     };
 
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let expect_json = !prep.streaming
+        || (content_type.contains("application/json") && !content_type.contains("event-stream"));
+
+    if expect_json {
+        let body = resp.into_body().read_to_string().map_err(|e| {
+            secrets::redact_secrets(&format!("{p_label} response read failed: {e}"), &redact_refs)
+        })?;
+        let events = parse_non_streaming_fallback(&prep, &body)
+            .map_err(|e| secrets::redact_secrets(&e, &redact_refs))?;
+        for ev in events {
+            emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
+        }
+        return Ok(());
+    }
+
     let mut reader = resp.into_body().into_reader();
-    let mut decoder = SseDecoder::new(cfg.provider, prep.model_name);
+    let mut decoder = ProtocolDecoder::from_prepared(&prep);
+    let mut sniff_buf: Vec<u8> = Vec::new();
+    let mut sniffed_sse = false;
     let mut buf = [0u8; 4096];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1370,18 +2266,53 @@ where
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                for ev in decoder.push_bytes(&buf[..n]) {
-                    on_event(ev);
+                if !sniffed_sse {
+                    sniff_buf.extend_from_slice(&buf[..n]);
+                    let trimmed = String::from_utf8_lossy(&sniff_buf);
+                    let first = trimmed.trim_start();
+                    if first.is_empty() {
+                        continue;
+                    }
+                    if first.starts_with('{') {
+                        // Upstream returned single JSON payload despite event-stream expectation
+                        continue;
+                    }
+                    sniffed_sse = true;
+                    let pending = std::mem::take(&mut sniff_buf);
+                    for ev in decoder.push_bytes(&pending) {
+                        emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
+                    }
+                } else {
+                    for ev in decoder.push_bytes(&buf[..n]) {
+                        emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
+                    }
                 }
             }
             Err(e) => {
-                return Err(format!("{} stream interrupted: {e}", cfg.provider.label()));
+                return Err(secrets::redact_secrets(
+                    &format!("{p_label} stream interrupted: {e}"),
+                    &redact_refs,
+                ));
             }
         }
     }
     if !cancel.load(Ordering::Relaxed) {
+        if !sniffed_sse && !sniff_buf.is_empty() {
+            let raw = String::from_utf8_lossy(&sniff_buf);
+            if raw.trim_start().starts_with('{') {
+                if let Ok(events) = parse_non_streaming_fallback(&prep, &raw) {
+                    for ev in events {
+                        emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
+                    }
+                    return Ok(());
+                }
+            }
+            for ev in decoder.push_bytes(&sniff_buf) {
+                emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
+            }
+        }
         for ev in decoder.finish() {
-            on_event(ev);
+            emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
         }
     }
     Ok(())
@@ -1403,12 +2334,67 @@ pub async fn stream_turn_web<F>(
 where
     F: FnMut(StreamEvent),
 {
+    let Some((provider, model_id)) = cfg.resolve_provider_and_model(None, None) else {
+        return Err("BYOK request called with Roblox provider".into());
+    };
+    let legacy_key = match provider.id.as_str() {
+        "anthropic" => (!cfg.anthropic_api_key.trim().is_empty()).then_some(cfg.anthropic_api_key.as_str()),
+        "openai" => (!cfg.openai_api_key.trim().is_empty()).then_some(cfg.openai_api_key.as_str()),
+        "gemini" => (!cfg.gemini_api_key.trim().is_empty()).then_some(cfg.gemini_api_key.as_str()),
+        _ => None,
+    };
+    let r_msgs: Vec<ResponsesInputMessage> = messages.iter().map(Into::into).collect();
+    stream_turn_web_v2(
+        &provider,
+        &model_id,
+        system,
+        &r_msgs,
+        tools,
+        cfg.default_thinking,
+        legacy_key,
+        cancel,
+        |ev| {
+            if let ResponsesOutputEvent::Stream(s) = ev {
+                on_event(s);
+            }
+        },
+    )
+    .await
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_turn_web_v2<F>(
+    provider: &CustomProviderConfig,
+    model_id: &str,
+    system: &str,
+    messages: &[ResponsesInputMessage],
+    tools: &[ToolDefinition],
+    thinking: ThinkingLevel,
+    legacy_key_override: Option<&str>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(TurnEvent),
+{
     use std::sync::atomic::Ordering;
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
 
-    let prep = prepare_request(cfg, system, messages, tools)?;
+    let prep = prepare_request_for_provider(
+        provider,
+        model_id,
+        system,
+        messages,
+        tools,
+        thinking,
+        legacy_key_override,
+    )?;
+    let redact_refs: Vec<&str> = prep.secrets_to_redact.iter().map(String::as_str).collect();
+    let p_label = provider.effective_display_name();
+
     let win = web_sys::window().ok_or("No browser window")?;
     let fetch_fn = js_sys::Reflect::get(&win, &JsValue::from_str("fetch"))
         .map_err(|_| "window.fetch unavailable")?
@@ -1417,6 +2403,7 @@ where
 
     let init = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&init, &"method".into(), &"POST".into());
+    let _ = js_sys::Reflect::set(&init, &"redirect".into(), &"error".into());
     let hdrs = js_sys::Object::new();
     for (k, v) in &prep.headers {
         let _ = js_sys::Reflect::set(&hdrs, &JsValue::from_str(k), &JsValue::from_str(v));
@@ -1427,12 +2414,17 @@ where
 
     let resp_promise = fetch_fn
         .call2(&win, &JsValue::from_str(&prep.url), &init.into())
-        .map_err(|e| format!("{} fetch failed: {e:?}", cfg.provider.label()))?
+        .map_err(|e| {
+            secrets::redact_secrets(&format!("{p_label} fetch failed: {e:?}"), &redact_refs)
+        })?
         .dyn_into::<js_sys::Promise>()
         .map_err(|_| "fetch did not return a Promise")?;
-    let resp = JsFuture::from(resp_promise)
-        .await
-        .map_err(|e| format!("{} network error (CORS or offline?): {e:?}", cfg.provider.label()))?;
+    let resp = JsFuture::from(resp_promise).await.map_err(|e| {
+        secrets::redact_secrets(
+            &format!("{p_label} network error (CORS or offline?): {e:?}"),
+            &redact_refs,
+        )
+    })?;
 
     let status = js_sys::Reflect::get(&resp, &"status".into())
         .ok()
@@ -1454,11 +2446,38 @@ where
         } else {
             String::new()
         };
-        let short: String = err_txt.trim().chars().take(320).collect();
-        return Err(format!("{} HTTP {status}: {short}", cfg.provider.label()));
+        let short: String = err_txt.trim().chars().take(360).collect();
+        return Err(secrets::redact_secrets(
+            &format!("{p_label} HTTP {status}: {short}"),
+            &redact_refs,
+        ));
     }
 
-    let mut decoder = SseDecoder::new(cfg.provider, prep.model_name);
+    if !prep.streaming {
+        let txt = if let Ok(tf) = js_sys::Reflect::get(&resp, &"text".into())
+            .and_then(|f| f.dyn_into::<js_sys::Function>())
+        {
+            if let Ok(p) = tf.call0(&resp).and_then(|v| v.dyn_into::<js_sys::Promise>()) {
+                JsFuture::from(p)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let events = parse_non_streaming_fallback(&prep, &txt)
+            .map_err(|e| secrets::redact_secrets(&e, &redact_refs))?;
+        for ev in events {
+            emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
+        }
+        return Ok(());
+    }
+
+    let mut decoder = ProtocolDecoder::from_prepared(&prep);
     let body = js_sys::Reflect::get(&resp, &"body".into()).unwrap_or(JsValue::NULL);
     if !body.is_null() && !body.is_undefined() {
         let get_reader = js_sys::Reflect::get(&body, &"getReader".into())
@@ -1487,9 +2506,9 @@ where
                 .map_err(|e| format!("reader.read failed: {e:?}"))?
                 .dyn_into::<js_sys::Promise>()
                 .map_err(|_| "reader.read did not return Promise")?;
-            let chunk_obj = JsFuture::from(p)
-                .await
-                .map_err(|e| format!("{} stream read error: {e:?}", cfg.provider.label()))?;
+            let chunk_obj = JsFuture::from(p).await.map_err(|e| {
+                secrets::redact_secrets(&format!("{p_label} stream read error: {e:?}"), &redact_refs)
+            })?;
             let done = js_sys::Reflect::get(&chunk_obj, &"done".into())
                 .ok()
                 .and_then(|v| v.as_bool())
@@ -1503,7 +2522,7 @@ where
                     let mut bytes = vec![0u8; arr.length() as usize];
                     arr.copy_to(&mut bytes);
                     for ev in decoder.push_bytes(&bytes) {
-                        on_event(ev);
+                        emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
                     }
                 }
             }
@@ -1511,7 +2530,7 @@ where
     }
     if !cancel.load(Ordering::Relaxed) {
         for ev in decoder.finish() {
-            on_event(ev);
+            emit_redacted_turn_event(ev, &redact_refs, &mut on_event);
         }
     }
     Ok(())
@@ -1721,6 +2740,138 @@ fn is_non_chat_openai_model(id: &str) -> bool {
     SKIP.iter().any(|k| lc.contains(k))
 }
 
+fn prepare_models_request_for_provider(
+    provider: &CustomProviderConfig,
+    legacy_key_override: Option<&str>,
+) -> Result<(String, Vec<(String, String)>, bool, Vec<String>), String> {
+    let (url, is_official_openai) = provider
+        .models_url()
+        .ok_or_else(|| format!("Provider '{}' has no base URL for model discovery.", provider.effective_display_name()))?;
+    let (headers, secrets_to_redact) =
+        build_auth_and_custom_headers(provider, &url, legacy_key_override)?;
+    Ok((url, headers, is_official_openai, secrets_to_redact))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_provider_models_native(
+    provider: &CustomProviderConfig,
+    legacy_key_override: Option<&str>,
+) -> Result<Vec<ModelConfig>, String> {
+    let (url, headers, is_official_openai, secrets_to_redact) =
+        prepare_models_request_for_provider(provider, legacy_key_override)?;
+    let redact_refs: Vec<&str> = secrets_to_redact.iter().map(String::as_str).collect();
+    let label = provider.effective_display_name();
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut req = agent.get(&url);
+    for (k, v) in &headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = req.call().map_err(|e| {
+        secrets::redact_secrets(&format!("Failed to list {label} models: {e}"), &redact_refs)
+    })?;
+    let status = resp.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(format!(
+            "{label} HTTP {status}: automatic redirects are blocked to prevent credential leakage."
+        ));
+    }
+    let body = resp.into_body().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        let short: String = body.trim().chars().take(180).collect();
+        return Err(secrets::redact_secrets(
+            &format!("{label} HTTP {status}: {short}"),
+            &redact_refs,
+        ));
+    }
+    providers::parse_discovered_models(
+        provider.protocol,
+        &provider.base_url,
+        &body,
+        is_official_openai,
+    )
+    .map_err(|e| secrets::redact_secrets(&e, &redact_refs))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_provider_models_web(
+    provider: &CustomProviderConfig,
+    legacy_key_override: Option<&str>,
+) -> Result<Vec<ModelConfig>, String> {
+    use wasm_bindgen::JsCast as _;
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen_futures::JsFuture;
+
+    let (url, headers, is_official_openai, secrets_to_redact) =
+        prepare_models_request_for_provider(provider, legacy_key_override)?;
+    let redact_refs: Vec<&str> = secrets_to_redact.iter().map(String::as_str).collect();
+    let label = provider.effective_display_name();
+
+    let win = web_sys::window().ok_or("No browser window")?;
+    let fetch_fn = js_sys::Reflect::get(&win, &JsValue::from_str("fetch"))
+        .map_err(|_| "window.fetch unavailable")?
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| "window.fetch is not a function")?;
+
+    let init = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&init, &"method".into(), &"GET".into());
+    let _ = js_sys::Reflect::set(&init, &"redirect".into(), &"error".into());
+    let hdrs = js_sys::Object::new();
+    for (k, v) in &headers {
+        let _ = js_sys::Reflect::set(&hdrs, &JsValue::from_str(k), &JsValue::from_str(v));
+    }
+    let _ = js_sys::Reflect::set(&init, &"headers".into(), &hdrs.into());
+
+    let p = fetch_fn
+        .call2(&win, &JsValue::from_str(&url), &init.into())
+        .map_err(|e| {
+            secrets::redact_secrets(&format!("{label} models fetch failed: {e:?}"), &redact_refs)
+        })?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(|_| "fetch did not return Promise")?;
+    let resp = JsFuture::from(p).await.map_err(|e| {
+        secrets::redact_secrets(&format!("{label} network error: {e:?}"), &redact_refs)
+    })?;
+    let status = js_sys::Reflect::get(&resp, &"status".into())
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as u16;
+    let body = if let Ok(tf) = js_sys::Reflect::get(&resp, &"text".into())
+        .and_then(|f| f.dyn_into::<js_sys::Function>())
+    {
+        if let Ok(tp) = tf.call0(&resp).and_then(|v| v.dyn_into::<js_sys::Promise>()) {
+            JsFuture::from(tp)
+                .await
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    if !(200..300).contains(&status) {
+        let short: String = body.trim().chars().take(180).collect();
+        return Err(secrets::redact_secrets(
+            &format!("{label} HTTP {status}: {short}"),
+            &redact_refs,
+        ));
+    }
+    providers::parse_discovered_models(
+        provider.protocol,
+        &provider.base_url,
+        &body,
+        is_official_openai,
+    )
+    .map_err(|e| secrets::redact_secrets(&e, &redact_refs))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_models_native(
     cfg: &ByokConfig,
@@ -1729,6 +2880,7 @@ pub fn fetch_models_native(
     let (url, headers, is_official_openai) = prepare_models_request(cfg, provider)?;
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .max_redirects(0)
         .http_status_as_error(false)
         .build()
         .new_agent();
@@ -1766,6 +2918,7 @@ pub async fn fetch_models_web(
 
     let init = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&init, &"method".into(), &"GET".into());
+    let _ = js_sys::Reflect::set(&init, &"redirect".into(), &"error".into());
     let hdrs = js_sys::Object::new();
     for (k, v) in &headers {
         let _ = js_sys::Reflect::set(&hdrs, &JsValue::from_str(k), &JsValue::from_str(v));
@@ -1916,5 +3069,284 @@ mod tests {
         assert_eq!(gem[0].id, "gemini-2.5-flash");
         assert_eq!(gem[0].display_name, "Gemini 2.5 Flash");
         assert_eq!(gem[0].context_window, Some(1_048_576));
+    }
+
+    #[test]
+    fn legacy_v1_config_migrates_plaintext_keys_and_strips_json_secrets() {
+        secrets::clear_test_secrets();
+        let legacy_json = r#"{
+            "provider": "openai",
+            "anthropic_api_key": "sk-ant-legacy-999",
+            "openai_api_key": "sk-proj-legacy-888",
+            "openai_model": "gpt-6.1-sol",
+            "openai_base_url": "https://api.xingchiapi.com",
+            "gemini_api_key": "AIza-legacy-777"
+        }"#;
+        let (cfg, migrated) = ByokConfig::from_json_with_migration(legacy_json);
+        assert!(migrated);
+        assert_eq!(cfg.version, 2);
+        assert_eq!(
+            secrets::get_provider_key("openai").as_deref(),
+            Some("sk-proj-legacy-888")
+        );
+        assert_eq!(
+            secrets::get_provider_key("anthropic").as_deref(),
+            Some("sk-ant-legacy-999")
+        );
+        assert_eq!(
+            secrets::get_provider_key("gemini").as_deref(),
+            Some("AIza-legacy-777")
+        );
+        assert_eq!(cfg.effective_active_model_id(), "gpt-6.1-sol");
+
+        let serialized = serde_json::to_string_pretty(&cfg).unwrap();
+        assert!(!serialized.contains("sk-proj-legacy-888"));
+        assert!(!serialized.contains("sk-ant-legacy-999"));
+        assert!(!serialized.contains("AIza-legacy-777"));
+        assert!(!serialized.contains("\"openai_api_key\":"));
+        assert!(!serialized.contains("\"anthropic_api_key\":"));
+        assert!(!serialized.contains("\"gemini_api_key\":"));
+    }
+
+    #[test]
+    fn xingchi_responses_request_and_mock_http_stream_plus_json_fallback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::AtomicBool,
+            Arc,
+        };
+
+        secrets::clear_test_secrets();
+        secrets::set_provider_key("xingchi", "sk-test-secret-000111").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let srv = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            let text = String::from_utf8_lossy(&req_buf);
+                            if let Some(hdr_end) = text.find("\r\n\r\n") {
+                                let cl = text[..hdr_end]
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= hdr_end + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let raw = String::from_utf8_lossy(&req_buf);
+                let first_line = raw.lines().next().unwrap_or("");
+                assert!(
+                    first_line.starts_with("POST /v1/responses ")
+                        || first_line.starts_with("GET /v1/models "),
+                    "Unexpected request line: {first_line}"
+                );
+                assert!(raw.to_ascii_lowercase().contains("authorization: bearer sk-test-secret-000111"));
+                assert!(raw.to_ascii_lowercase().contains("x-tenant: rbx"));
+
+                if first_line.starts_with("GET /v1/models ") {
+                    let body = r#"{"data":[{"id":"gpt-6.1-sol","context_window":1050000}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if idx == 0 {
+                    let body_json: J =
+                        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap();
+                    assert_eq!(body_json["model"], "gpt-6.1-sol");
+                    assert_eq!(body_json["reasoning"]["effort"], "xhigh");
+                    assert!(body_json.get("temperature").is_none());
+
+                    let sse = concat!(
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+                        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":\"Inspecting \"}\n\n",
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_tree\",\"arguments\":\"\"}}\n\n",
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_tree\",\"arguments\":\"{\\\"depth\\\":2}\"}}\n\n",
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"enc_abc\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Inspecting \"}]}}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":500,\"output_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":200}}}}\n\n",
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    // Non-streaming JSON fallback + incomplete status
+                    let json_body = r#"{
+                        "id": "resp_2",
+                        "model": "gpt-6.1-sol",
+                        "status": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "output": [{"type":"message","content":[{"type":"output_text","text":"Partial fallback text"}]}],
+                        "usage": {"input_tokens": 120, "output_tokens": 25}
+                    }"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                        json_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut xingchi = providers::preset_xingchi();
+        xingchi.base_url = base_url;
+        xingchi.custom_headers = vec![("X-Tenant".into(), "rbx".into())];
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let msgs = vec![ResponsesInputMessage {
+            role: "user".into(),
+            content: vec![ContentBlock::Text { text: "Inspect".into() }],
+            reasoning_echo: None,
+        }];
+        let tool = ToolDefinition {
+            name: "get_tree".into(),
+            description: "Tree".into(),
+            input_schema: json!({"type":"object","properties":{"depth":{"type":"integer"}}}),
+        };
+
+        let mut evs = Vec::new();
+        stream_turn_native_v2(
+            &xingchi,
+            "gpt-6.1-sol",
+            "System",
+            &msgs,
+            &[tool.clone()],
+            ThinkingLevel::XHigh,
+            None,
+            &cancel,
+            |ev| evs.push(ev),
+        )
+        .unwrap();
+
+        assert!(evs.iter().any(|e| matches!(e, TurnEvent::Stream(StreamEvent::ThinkingDelta { thinking, .. }) if thinking == "Inspecting ")));
+        assert!(evs.iter().any(|e| matches!(e, TurnEvent::Stream(StreamEvent::JsonDelta { json_delta, .. }) if json_delta == "{\"depth\":2}")));
+        assert!(evs.iter().any(|e| matches!(e, TurnEvent::ReasoningEcho(echo) if echo.items.len() == 1 && echo.items[0].encrypted_content.as_deref() == Some("enc_abc"))));
+        assert!(evs.iter().any(|e| matches!(e, TurnEvent::Stream(StreamEvent::Usage { input_tokens: Some(500), output_tokens: Some(40), cache_read_tokens: Some(200) }))));
+
+        // Second request hits non-streaming JSON fallback
+        let mut evs2 = Vec::new();
+        stream_turn_native_v2(
+            &xingchi,
+            "gpt-6.1-sol",
+            "System",
+            &msgs,
+            &[tool],
+            ThinkingLevel::Medium,
+            None,
+            &cancel,
+            |ev| evs2.push(ev),
+        )
+        .unwrap();
+        assert!(evs2.iter().any(|e| matches!(e, TurnEvent::Stream(StreamEvent::TextDelta { text, .. }) if text == "Partial fallback text")));
+        assert!(evs2.iter().any(|e| matches!(e, TurnEvent::Incomplete { reason } if reason == "max_output_tokens")));
+
+        // Third request: custom-provider model discovery
+        let discovered = fetch_provider_models_native(&xingchi, None).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "gpt-6.1-sol");
+        assert_eq!(discovered[0].context_window, 1_050_000);
+
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn redirect_and_invalid_custom_endpoint_are_blocked_without_leaking_secrets() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        secrets::clear_test_secrets();
+        secrets::set_provider_key("custom_redir", "sk-never-leak-this-secret").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                use std::io::Read;
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf); // consume the request before replying
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: https://attacker.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let p = CustomProviderConfig {
+            id: "custom_redir".into(),
+            name: "Redir".into(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            append_v1: true,
+            protocol: ApiProtocol::OpenAiResponses,
+            auth_method: AuthMethod::BearerApiKey,
+            ..Default::default()
+        };
+        let err = stream_turn_native_v2(
+            &p,
+            "gpt-6.1-sol",
+            "sys",
+            &[],
+            &[],
+            ThinkingLevel::Medium,
+            None,
+            &Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("redirects are blocked"), "err={err}");
+        assert!(!err.contains("sk-never-leak-this-secret"));
+
+        // Non-HTTPS remote host is blocked
+        let mut insecure = p.clone();
+        insecure.base_url = "http://remote.example.com".into();
+        let err2 = prepare_request_for_provider(
+            &insecure,
+            "gpt-6.1-sol",
+            "sys",
+            &[],
+            &[],
+            ThinkingLevel::Medium,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err2.contains("https://"));
+
+        // Reserved header override blocked
+        let mut bad_hdr = p;
+        bad_hdr.custom_headers = vec![("Authorization".into(), "Bearer hijack".into())];
+        assert!(prepare_request_for_provider(
+            &bad_hdr,
+            "gpt-6.1-sol",
+            "sys",
+            &[],
+            &[],
+            ThinkingLevel::Medium,
+            None,
+        )
+        .is_err());
     }
 }

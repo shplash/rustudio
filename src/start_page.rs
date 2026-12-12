@@ -49,6 +49,7 @@ pub(super) enum MobileTab {
     Shared,
     Files,
     Groups,
+    Ai,
 }
 
 type Listing = Option<Result<Vec<Experience>, String>>;
@@ -144,6 +145,8 @@ pub struct StartPage {
     mobile_url_sheet: bool,
     /// Progressive scroll-revealed card counts per section key on mobile.
     mobile_revealed: HashMap<String, usize>,
+    /// Desktop Start Page toggle to show the AI Hub in the main Home area.
+    pub(crate) desktop_ai_open: bool,
 }
 
 impl StartPage {
@@ -229,6 +232,7 @@ impl Default for StartPage {
             mobile_group: None,
             mobile_url_sheet: false,
             mobile_revealed: HashMap::new(),
+            desktop_ai_open: false,
         }
     }
 }
@@ -952,6 +956,7 @@ impl Editor {
         for d in todo {
             match d {
                 Do::Jump(k) => {
+                    self.start.desktop_ai_open = false;
                     self.start.collapsed.remove(&k);
                     self.start.jump = Some(k);
                 }
@@ -1285,6 +1290,21 @@ impl Editor {
         {
             todo.push(Do::OpenFolder);
         }
+        ui.add_space(if touch { 4.0 } else { 6.0 });
+        if big(
+            ui,
+            "AI Assistant",
+            if self.start.desktop_ai_open {
+                theme::accent()
+            } else {
+                theme::panel_alt()
+            },
+        )
+        .on_hover_text("Providers, models, thinking, compaction & appearance")
+        .clicked()
+        {
+            self.start.desktop_ai_open = !self.start.desktop_ai_open;
+        }
         ui.add_space(if touch { 10.0 } else { 14.0 });
         ui.label(RichText::new("JUMP TO").small().color(theme::text_dim()));
         ui.add_space(4.0);
@@ -1350,6 +1370,26 @@ impl Editor {
     }
 
     fn start_body(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, bottom_inset: f32, ime_h: f32, todo: &mut Vec<Do>) {
+        if self.start.desktop_ai_open {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("AI Assistant")
+                        .size(if touch { 23.0 } else { 22.0 })
+                        .strong()
+                        .color(theme::text()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let back_btn = egui::Button::new("← Back to Home")
+                        .min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));
+                    if ui.add(back_btn).clicked() {
+                        self.start.desktop_ai_open = false;
+                    }
+                });
+            });
+            ui.add_space(if touch { 8.0 } else { 10.0 });
+            self.assistant_hub_ui(ui, false, touch);
+            return;
+        }
         // The open-by-ID row sits at the bottom, as in File > Open from Roblox.
         egui::Panel::bottom("start_url")
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 }))
@@ -2942,5 +2982,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn home_ai_navigation_state_transitions() {
+        let mut sp = StartPage::default();
+        assert_eq!(sp.mobile_tab, MobileTab::Recent);
+        assert!(!sp.desktop_ai_open);
+
+        sp.mobile_tab = MobileTab::Ai;
+        assert_eq!(sp.mobile_tab, MobileTab::Ai);
+        assert_ne!(sp.mobile_tab, MobileTab::Recent);
+
+        sp.mobile_tab = MobileTab::Templates;
+        assert_eq!(sp.mobile_tab, MobileTab::Templates);
+
+        sp.desktop_ai_open = true;
+        assert!(sp.desktop_ai_open);
+        sp.desktop_ai_open = false;
+        assert!(!sp.desktop_ai_open);
     }
 }

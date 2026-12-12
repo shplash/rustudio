@@ -1189,7 +1189,7 @@ pub mod store {
         }
     }
 
-    pub(crate) fn delete_str(key: &str) {
+    pub fn delete_str(key: &str) {
         if let Some(s) = storage() {
             let _ = s.remove_item(&format!("{PREFIX}{key}"));
         }

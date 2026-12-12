@@ -23,6 +23,8 @@ unsafe extern "C" {
     fn rustudio_ios_clipboard_get() -> *mut c_char;
     fn rustudio_ios_share_text(title: *const c_char, text: *const c_char) -> bool;
     fn rustudio_ios_open_url(url: *const c_char);
+    fn rustudio_ios_open_auth_session(url: *const c_char);
+    fn rustudio_ios_dismiss_auth_session();
 
     fn rustudio_ios_low_memory() -> bool;
     fn rustudio_ios_memory_stats(out_footprint_mb: *mut u64, out_avail_mb: *mut u64);
@@ -125,6 +127,15 @@ pub fn share_text(title: &str, text: &str) -> bool {
 pub fn open_url(url: &str) {
     let u = to_cstring(url);
     unsafe { rustudio_ios_open_url(u.as_ptr()) };
+}
+
+pub fn open_auth_session(url: &str) {
+    let u = to_cstring(url);
+    unsafe { rustudio_ios_open_auth_session(u.as_ptr()) };
+}
+
+pub fn dismiss_auth_session() {
+    unsafe { rustudio_ios_dismiss_auth_session() };
 }
 
 pub fn low_memory() -> bool {

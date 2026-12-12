@@ -433,11 +433,22 @@ fn render_selectable_message_box(ui: &mut egui::Ui, msg_key: &str, text: &str) {
 }
 
 fn render_message_actions(ui: &mut egui::Ui, msg_key: &str, text: &str, align_right: bool) {
+    let _ = render_message_actions_with_compact(ui, msg_key, text, align_right, false);
+}
+
+fn render_message_actions_with_compact(
+    ui: &mut egui::Ui,
+    msg_key: &str,
+    text: &str,
+    align_right: bool,
+    allow_compact_here: bool,
+) -> bool {
     if text.trim().is_empty() {
-        return;
+        return false;
     }
     let copied = assistant_is_copied(ui.ctx(), msg_key);
-    let draw_btns = |ui: &mut egui::Ui| {
+    let mut compact_clicked = false;
+    let draw_btns = |ui: &mut egui::Ui, compact_clicked: &mut bool| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let copy_lbl = if copied { "Copied" } else { "Copy" };
         if ui
@@ -469,14 +480,36 @@ fn render_message_actions(ui: &mut egui::Ui, msg_key: &str, text: &str, align_ri
                 d.insert_temp(egui::Id::new(ASSISTANT_SELECT_MSG_KEY), msg_key.to_string());
             });
         }
+        if allow_compact_here
+            && ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Compact here")
+                            .size(10.5)
+                            .color(text_faint()),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Compact conversation history up through this message")
+                .clicked()
+        {
+            *compact_clicked = true;
+        }
     };
     if align_right {
         ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), draw_btns);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                draw_btns(ui, &mut compact_clicked);
+            });
         });
     } else {
-        ui.horizontal(draw_btns);
+        ui.horizontal(|ui| {
+            draw_btns(ui, &mut compact_clicked);
+        });
     }
+    compact_clicked
 }
 
 fn ensure_assistant_ime_output(ctx: &egui::Context, rect: Rect, clip: Rect) {
@@ -525,16 +558,19 @@ impl Editor {
                 format!("Retrying ({}/{})…", retry.attempt, super::MAX_TRANSIENT_RETRIES),
             );
         }
+        if self.assistant.compaction.is_some() {
+            return (theme::select(), "Compacting context…".into());
+        }
         if self.assistant.is_busy() {
             return (theme::select(), "Working…".into());
         }
-        if self.assistant.byok.provider.is_byok() {
-            let prov = self.assistant.byok.provider.label();
-            let model = self.assistant.byok.active_model();
-            return if self.assistant.byok.is_byok_ready() {
-                (OK_GREEN, format!("{prov} ({model}) · Full MCP"))
+        if let Some((p, mid)) = self.assistant.byok.resolve_provider_and_model(None, None) {
+            let oauth_signed_in = super::oauth::load_openai_session().is_some();
+            let pname = p.effective_display_name();
+            return if p.has_credentials(oauth_signed_in) {
+                (OK_GREEN, format!("{pname} ({mid}) · Full MCP"))
             } else {
-                (theme::warn(), format!("{prov}: API key needed"))
+                (theme::warn(), format!("{pname}: credentials needed"))
             };
         }
         roblox_conn_status_dot(
@@ -620,12 +656,21 @@ impl Editor {
     pub fn assistant_ui(&mut self, ui: &mut egui::Ui) {
         let panel_rect = ui.available_rect_before_wrap();
         ui.set_max_width(panel_rect.width().max(80.0));
-        ui.painter().rect_filled(panel_rect, 0.0, canvas_bg());
+        let bg = canvas_bg();
+        let alpha = self.assistant.appearance.glass_alpha_u8();
+        let bg_alpha = if alpha < 255 {
+            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha)
+        } else {
+            bg
+        };
+        ui.painter().rect_filled(panel_rect, 0.0, bg_alpha);
 
         let mut send_prompt: Option<String> = None;
         let mut tool_decision: Option<(usize, usize, bool, bool)> = None;
         let mut submit_questions = false;
         let mut switch_to_agent_and_implement = false;
+        let mut compact_here_msg_id: Option<String> = None;
+        let mut revert_compact_clicked = false;
 
         // When the panel height is very tight (e.g. mobile soft keyboard open in
         // landscape), hide redundant header/plan/footer chrome so the composer
@@ -639,23 +684,33 @@ impl Editor {
             self.assistant_header_ui(ui);
         }
 
-        // ── Inline Models & API keys settings view ───────────────────────────
+        // ── Inline AI Hub & Settings view ────────────────────────────────────
         if self.assistant.settings_open {
-            self.assistant_settings_ui(ui);
+            self.assistant_hub_ui(ui, true, rustudio_core::rustudio_settings::mobile_ui());
             return;
         }
 
-        // ── Signed-out state (only blocks when no Roblox session AND no BYOK key) ─
-        if !self.assistant.byok.provider.is_byok() && self.game.account.active_id().is_none() {
-            if let Some(first_prov) = [
-                AssistantProvider::Anthropic,
-                AssistantProvider::OpenAI,
-                AssistantProvider::Gemini,
-            ]
-            .into_iter()
-            .find(|&p| self.assistant.byok.has_credentials_for(p))
+        // ── Signed-out state (only blocks when no Roblox session AND no external credentials) ─
+        let oauth_signed_in = super::oauth::load_openai_session().is_some();
+        let has_resolved = self
+            .assistant
+            .byok
+            .resolve_provider_and_model(None, None)
+            .is_some();
+        if !has_resolved && self.game.account.active_id().is_none() {
+            if let Some(first_ready) = self
+                .assistant
+                .byok
+                .providers
+                .iter()
+                .find(|p| p.enabled && p.has_credentials(oauth_signed_in))
+                .cloned()
             {
-                self.assistant.byok.provider = first_prov;
+                let dm = first_ready.default_model_id.trim();
+                self.assistant.byok.select_active(
+                    Some(&first_ready.id),
+                    (!dm.is_empty()).then_some(dm),
+                );
                 self.assistant.byok.save();
             } else {
                 ui.add_space(36.0);
@@ -668,7 +723,7 @@ impl Editor {
                     ui.label(RichText::new("AI Assistant").size(15.0).strong().color(text_bright()));
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Sign in to Roblox to use Studio Assistant, or bring your own API key (Anthropic, OpenAI, Gemini) with full MCP access.")
+                        RichText::new("Sign in to Roblox to use Studio Assistant, or configure Xingchi / OpenAI / Anthropic / Gemini / Codex OAuth in AI Hub.")
                             .size(12.0)
                             .color(text_muted()),
                     );
@@ -677,15 +732,16 @@ impl Editor {
                         self.game.account.open = true;
                     }
                     ui.add_space(8.0);
-                    if pill_button(ui, "Use your own API key", pill_bg(), text_bright()).clicked() {
+                    if pill_button(ui, "Open AI Hub & Providers", pill_bg(), text_bright()).clicked() {
                         self.assistant.settings_open = true;
+                        self.assistant.hub_tab = super::hub_ui::HubTab::Providers;
                     }
                 });
                 return;
             }
         }
 
-        // ── 2. Optional error banner (human-readable) ────────────────────────
+        // ── 2. Optional error & compaction/incomplete banners ──────────────
         if let Some(raw_err) = self.assistant.last_error.clone() {
             let clean = friendly_error_text(&raw_err);
             let can_retry = !self.assistant.is_busy()
@@ -748,6 +804,128 @@ impl Editor {
                 self.assistant_retry_last_turn();
             } else if dismiss {
                 self.assistant.last_error = None;
+            }
+        }
+
+        // Active compaction progress banner (with Cancel)
+        if let Some(progress_lbl) = self
+            .assistant
+            .compaction
+            .as_ref()
+            .map(|c| c.progress_label.clone())
+        {
+            let mut cancel_compact = false;
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 6,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    Frame::new()
+                        .fill(pill_bg())
+                        .stroke(Stroke::new(1.0, composer_border_focus()))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width()).max(80.0));
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(&progress_lbl).size(11.5).color(text_bright()));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pill_button(ui, "Cancel", composer_bg(), text_bright()).clicked()
+                                    {
+                                        cancel_compact = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if cancel_compact {
+                self.assistant_cancel_compaction();
+            }
+        } else if let Some((notice, is_warn)) = self.assistant.compaction_notice.clone() {
+            let mut dismiss = false;
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 6,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    let (fill, stroke, fg) = if is_warn {
+                        (
+                            Color32::from_rgb(56, 44, 24),
+                            Color32::from_rgb(120, 92, 44),
+                            Color32::from_rgb(246, 214, 152),
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(24, 46, 36),
+                            Color32::from_rgb(48, 92, 68),
+                            Color32::from_rgb(184, 236, 198),
+                        )
+                    };
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, stroke))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width()).max(80.0));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&notice).size(11.5).color(fg));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_btn(ui, "x", 12.0, 18.0, fg, "Dismiss").clicked() {
+                                        dismiss = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if dismiss {
+                self.assistant.compaction_notice = None;
+            }
+        }
+
+        if let Some(inc) = self.assistant.incomplete_notice.clone() {
+            let mut dismiss = false;
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 6,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgb(56, 44, 24))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(120, 92, 44)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width()).max(80.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&inc)
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(246, 214, 152)),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_btn(ui, "x", 12.0, 18.0, text_muted(), "Dismiss")
+                                        .clicked()
+                                    {
+                                        dismiss = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if dismiss {
+                self.assistant.incomplete_notice = None;
             }
         }
 
@@ -890,13 +1068,42 @@ impl Editor {
                                 .as_ref()
                                 .filter(|s| s.thread_id == active_id)
                                 .map(|s| s.msg_index);
+                            let body_size = self.assistant.appearance.body_font_size();
+                            let code_size = self.assistant.appearance.code_font_size();
+                            let bubble_pad = self.assistant.appearance.user_bubble_pad();
+                            let msg_gap = self.assistant.appearance.effective_message_gap();
+                            let summary_modal_slot = &mut self.assistant.summary_modal;
 
                             if let Some(thread) =
                                 self.assistant.threads.iter_mut().find(|t| t.id == active_id)
                             {
-                                let segments =
-                                    build_transcript_segments(&thread.id, &thread.messages, streaming_msg_idx);
+                                let segments = build_transcript_segments(
+                                    &thread.id,
+                                    &thread.messages,
+                                    streaming_msg_idx,
+                                );
+                                let boundary_idx = thread.active_compact_boundary_idx();
+                                let latest_marker_id =
+                                    thread.active_compact_marker().map(|m| m.id.clone());
+                                let markers = thread.compact_markers.clone();
+                                let msg_count = thread.messages.len();
                                 let expanded_groups = &mut self.assistant.expanded_activity_groups;
+
+                                let seg_msg_idx = |seg: &TranscriptSegment| -> Option<usize> {
+                                    match seg {
+                                        TranscriptSegment::User { msg_idx }
+                                        | TranscriptSegment::AssistantText { msg_idx } => {
+                                            Some(*msg_idx)
+                                        }
+                                        TranscriptSegment::ActivityGroup { steps, .. } => {
+                                            steps.last().map(|s| match *s {
+                                                ActivityStep::Thinking { msg_idx, .. }
+                                                | ActivityStep::Tool { msg_idx, .. } => msg_idx,
+                                            })
+                                        }
+                                        TranscriptSegment::AssistantWaiting => None,
+                                    }
+                                };
 
                                 for (si, seg) in segments.iter().enumerate() {
                                     let is_last = si + 1 == segments.len();
@@ -904,33 +1111,76 @@ impl Editor {
                                         segments.get(si + 1),
                                         Some(TranscriptSegment::ActivityGroup { .. })
                                     );
+                                    let cur_mi = seg_msg_idx(seg);
+                                    let next_mi = segments.get(si + 1).and_then(seg_msg_idx);
+
                                     match seg {
                                         TranscriptSegment::User { msg_idx } => {
                                             let msg_key = format!("u:{}:{}", thread.id, msg_idx);
+                                            let msg_id = thread.messages[*msg_idx].id.clone();
                                             let msg_text = &thread.messages[*msg_idx].text;
-                                            if active_select_key.as_deref() == Some(msg_key.as_str()) {
+                                            let allow_compact = streaming_msg_idx != Some(*msg_idx)
+                                                && !msg_id.is_empty()
+                                                && boundary_idx.is_none_or(|b| *msg_idx > b)
+                                                && *msg_idx + 1 < msg_count;
+                                            if active_select_key.as_deref() == Some(msg_key.as_str())
+                                            {
                                                 render_selectable_message_box(ui, &msg_key, msg_text);
                                             } else {
-                                                render_user_bubble(ui, msg_text, content_w);
-                                                render_message_actions(ui, &msg_key, msg_text, true);
+                                                render_user_bubble_sized(
+                                                    ui,
+                                                    msg_text,
+                                                    content_w,
+                                                    body_size,
+                                                    bubble_pad,
+                                                );
+                                                if render_message_actions_with_compact(
+                                                    ui,
+                                                    &msg_key,
+                                                    msg_text,
+                                                    true,
+                                                    allow_compact,
+                                                ) {
+                                                    compact_here_msg_id = Some(msg_id);
+                                                }
                                             }
                                             if !is_last {
-                                                ui.add_space(10.0);
+                                                ui.add_space(msg_gap);
                                             }
                                         }
                                         TranscriptSegment::AssistantText { msg_idx } => {
                                             let msg_key = format!("a:{}:{}", thread.id, msg_idx);
+                                            let msg_id = thread.messages[*msg_idx].id.clone();
                                             let msg_text = &thread.messages[*msg_idx].text;
-                                            if active_select_key.as_deref() == Some(msg_key.as_str()) {
+                                            let allow_compact = streaming_msg_idx != Some(*msg_idx)
+                                                && !msg_id.is_empty()
+                                                && boundary_idx.is_none_or(|b| *msg_idx > b)
+                                                && *msg_idx + 1 < msg_count;
+                                            if active_select_key.as_deref() == Some(msg_key.as_str())
+                                            {
                                                 render_selectable_message_box(ui, &msg_key, msg_text);
                                             } else {
-                                                render_markdown(ui, msg_text);
-                                                if streaming_msg_idx != Some(*msg_idx) {
-                                                    render_message_actions(ui, &msg_key, msg_text, false);
+                                                render_markdown_sized(
+                                                    ui, msg_text, body_size, code_size,
+                                                );
+                                                if streaming_msg_idx != Some(*msg_idx)
+                                                    && render_message_actions_with_compact(
+                                                        ui,
+                                                        &msg_key,
+                                                        msg_text,
+                                                        false,
+                                                        allow_compact,
+                                                    )
+                                                {
+                                                    compact_here_msg_id = Some(msg_id);
                                                 }
                                             }
                                             if !is_last {
-                                                ui.add_space(if next_is_activity { 8.0 } else { 12.0 });
+                                                ui.add_space(if next_is_activity {
+                                                    (msg_gap * 0.7).max(4.0)
+                                                } else {
+                                                    msg_gap
+                                                });
                                             }
                                         }
                                         TranscriptSegment::AssistantWaiting => {
@@ -939,12 +1189,12 @@ impl Editor {
                                                 ui.add_space(4.0);
                                                 ui.label(
                                                     RichText::new("Thinking…")
-                                                        .size(12.5)
+                                                        .size((body_size - 0.5).max(10.5))
                                                         .color(text_muted()),
                                                 );
                                             });
                                             if !is_last {
-                                                ui.add_space(12.0);
+                                                ui.add_space(msg_gap);
                                             }
                                         }
                                         TranscriptSegment::ActivityGroup {
@@ -963,7 +1213,71 @@ impl Editor {
                                                 tool_decision = Some(dec);
                                             }
                                             if !is_last {
-                                                ui.add_space(10.0);
+                                                ui.add_space(msg_gap);
+                                            }
+                                        }
+                                    }
+
+                                    // Render inline CompactMarker divider after the message's last segment
+                                    if let Some(mi) = cur_mi {
+                                        if next_mi != Some(mi) {
+                                            let ended_id = thread.messages[mi].id.as_str();
+                                            for cm in &markers {
+                                                if cm.last_compacted_msg_id == ended_id {
+                                                    ui.add_space(6.0);
+                                                    let is_latest =
+                                                        latest_marker_id.as_deref() == Some(&cm.id);
+                                                    Frame::new()
+                                                        .fill(pill_bg())
+                                                        .stroke(Stroke::new(1.0, border_subtle()))
+                                                        .corner_radius(CornerRadius::same(7))
+                                                        .inner_margin(Margin::symmetric(10, 6))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(
+                                                                ui.available_width().max(100.0),
+                                                            );
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "Compacted {} msgs (~{} -> ~{})",
+                                                                        cm.compacted_count,
+                                                                        format_tokens(u64::from(cm.tokens_before)),
+                                                                        format_tokens(u64::from(cm.tokens_after)),
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(text_muted()),
+                                                                );
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(Align::Center),
+                                                                    |ui| {
+                                                                        if is_latest
+                                                                            && pill_button(
+                                                                                ui,
+                                                                                "Revert",
+                                                                                composer_bg(),
+                                                                                text_bright(),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            revert_compact_clicked = true;
+                                                                        }
+                                                                        if pill_button(
+                                                                            ui,
+                                                                            "View Summary",
+                                                                            composer_bg(),
+                                                                            text_bright(),
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            *summary_modal_slot =
+                                                                                Some(cm.clone());
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                        });
+                                                    ui.add_space(8.0);
+                                                }
                                             }
                                         }
                                     }
@@ -1094,6 +1408,12 @@ impl Editor {
             }
             send_prompt = Some("Implement the finalized plan step by step.".into());
         }
+        if let Some(mid) = compact_here_msg_id {
+            self.assistant_compact_before_msg(&mid, None);
+        }
+        if revert_compact_clicked {
+            self.assistant_revert_last_compact();
+        }
         if let Some(prompt) = send_prompt {
             if self.assistant.worker.is_none() {
                 if let Some(uid) = self.game.account.active_id() {
@@ -1101,6 +1421,51 @@ impl Editor {
                 }
             }
             self.assistant_send_user_message(prompt);
+        }
+
+        // Summary preview modal for inline CompactMarkers
+        if let Some(marker) = self.assistant.summary_modal.clone() {
+            let mut open = true;
+            let mut close_now = false;
+            egui::Window::new("Compacted Context Summary")
+                .id(egui::Id::new("assistant_compact_summary_modal"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(360.0)
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Compacted {} messages ({} -> {} est. tokens · model: {})",
+                            marker.compacted_count,
+                            format_tokens(u64::from(marker.tokens_before)),
+                            format_tokens(u64::from(marker.tokens_after)),
+                            marker.model_id
+                        ))
+                        .size(11.5)
+                        .color(text_muted()),
+                    );
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            render_markdown(ui, &marker.summary);
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if pill_button(ui, "Copy Summary", pill_bg(), text_bright()).clicked() {
+                            assistant_copy_text(ui.ctx(), marker.summary.clone());
+                        }
+                        if pill_button(ui, "Close", theme::accent(), theme::text_on(theme::accent()))
+                            .clicked()
+                        {
+                            close_now = true;
+                        }
+                    });
+                });
+            if !open || close_now {
+                self.assistant.summary_modal = None;
+            }
         }
     }
 
@@ -1215,6 +1580,8 @@ impl Editor {
         // Right: subtle status dot + New Chat icon + Overflow (⋯) icon
         let mut open_settings_delete = false;
         let mut open_byok_settings = false;
+        let mut open_appearance = false;
+        let mut compact_now = false;
         let mut toggle_auto: Option<bool> = None;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Overflow menu button (⋯)
@@ -1322,8 +1689,16 @@ impl Editor {
                     }
 
                     ui.separator();
-                    if menu_row_btn(ui, W, "adjustments-horizontal", "API keys…", false) {
+                    if menu_row_btn(ui, W, "adjustments-horizontal", "AI Hub & Settings…", false) {
                         open_byok_settings = true;
+                        ui.close();
+                    }
+                    if menu_row_btn(ui, W, "sparkles", "Appearance…", false) {
+                        open_appearance = true;
+                        ui.close();
+                    }
+                    if menu_row_btn(ui, W, "refresh", "Compact conversation", false) {
+                        compact_now = true;
                         ui.close();
                     }
                     let mut auto = auto_now;
@@ -1362,6 +1737,17 @@ impl Editor {
         }
         if open_byok_settings {
             self.assistant.settings_open = !self.assistant.settings_open;
+            if self.assistant.settings_open {
+                self.assistant.hub_tab = super::hub_ui::HubTab::Model;
+            }
+        }
+        if open_appearance {
+            self.assistant.settings_open = true;
+            self.assistant.hub_tab = super::hub_ui::HubTab::Appearance;
+        }
+        if compact_now {
+            self.assistant.settings_open = false;
+            self.assistant_trigger_manual_compact(None);
         }
         if let Some(auto) = toggle_auto {
             self.assistant.auto_approve = auto;
@@ -1372,6 +1758,7 @@ impl Editor {
         }
     }
 
+    #[allow(dead_code)]
     fn assistant_settings_ui(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut refresh_now = false;
@@ -1572,20 +1959,20 @@ impl Editor {
     }
 
     fn assistant_footer_caption(&self) -> Option<String> {
-        if self.assistant.byok.provider.is_byok() {
-            let prov_enum = self.assistant.byok.provider;
-            let prov = prov_enum.label();
-            let model = self.assistant.byok.active_model();
-            if self.assistant.byok.is_byok_ready() {
-                Some(format!("{prov} · {model}"))
-            } else if self.assistant.byok.has_credentials_for(prov_enum) {
-                if self.assistant.models_loading.contains(&prov_enum) {
-                    Some(format!("{prov} · Loading available models…"))
+        let resolved = self.assistant.byok.resolve_provider_and_model(None, None);
+        if let Some((p, mid)) = resolved {
+            let oauth_signed_in = super::oauth::load_openai_session().is_some();
+            let pname = p.effective_display_name();
+            if p.has_credentials(oauth_signed_in) {
+                if self.assistant.provider_models_loading.contains(&p.id) {
+                    Some(format!("{pname} · Loading models…"))
+                } else if mid.trim().is_empty() {
+                    Some(format!("{pname} · Pick a model from the selector"))
                 } else {
-                    Some(format!("{prov} · Pick a model from the model selector"))
+                    Some(format!("{pname} · {mid} · {}", p.auth_method.billing_badge()))
                 }
             } else {
-                Some(format!("{prov} selected — add your API key in API keys"))
+                Some(format!("{pname} selected — configure credentials in AI Hub"))
             }
         } else {
             roblox_footer_caption(&self.assistant.conn_state)
@@ -1891,16 +2278,27 @@ impl Editor {
 
                                 ui.add_space(6.0);
 
-                                // Model picker pill dropdown ("Roblox ▾" or active BYOK model),
-                                // clamped to the remaining horizontal space so it never overlaps
-                                // the left action buttons on narrow panels.
+                                // Model picker pill dropdown ("Roblox ▾" or active BYOK/custom model)
+                                let oauth_signed_in = super::oauth::load_openai_session().is_some();
+                                let resolved_model =
+                                    self.assistant.byok.resolve_provider_and_model(None, None);
+                                let is_external = resolved_model.is_some();
                                 let max_pill_w = (ui.available_width() - 4.0).max(52.0);
-                                let pill_col = if self.assistant.byok.provider.is_byok() {
+                                let pill_col = if is_external {
                                     text_bright()
                                 } else {
                                     text_muted()
                                 };
-                                let raw_lbl = self.assistant.byok.short_pill_label();
+                                let raw_lbl = resolved_model
+                                    .as_ref()
+                                    .map(|(p, m)| {
+                                        if m.trim().is_empty() {
+                                            p.effective_display_name().to_string()
+                                        } else {
+                                            m.clone()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "Roblox Auto".into());
                                 let mut pg = ui.painter().layout_no_wrap(
                                     raw_lbl.clone(),
                                     FontId::proportional(11.5),
@@ -1911,7 +2309,10 @@ impl Editor {
                                     let chars: Vec<char> = raw_lbl.chars().collect();
                                     let mut trimmed = String::from("…");
                                     for n in (1..chars.len()).rev() {
-                                        let cand = format!("{}…", chars[..n].iter().collect::<String>());
+                                        let cand = format!(
+                                            "{}…",
+                                            chars[..n].iter().collect::<String>()
+                                        );
                                         let g = ui.painter().layout_no_wrap(
                                             cand.clone(),
                                             FontId::proportional(11.5),
@@ -1941,7 +2342,7 @@ impl Editor {
                                     13.0,
                                     if presp.hovered() {
                                         pill_hover()
-                                    } else if self.assistant.byok.provider.is_byok() {
+                                    } else if is_external {
                                         if theme::is_dark() {
                                             Color32::from_rgb(36, 46, 62)
                                         } else {
@@ -1965,18 +2366,22 @@ impl Editor {
                                     self.assistant.refresh_all_configured_models(false);
                                 }
 
-                                let mut pick_selection: Option<(AssistantProvider, String)> = None;
+                                let mut pick_selection: Option<(Option<String>, Option<String>)> =
+                                    None;
                                 let mut refresh_models = false;
                                 let mut open_cfg = false;
-                                let cur_prov = self.assistant.byok.provider;
-                                let cur_model = self.assistant.byok.active_model().to_string();
+                                let cur_pid = resolved_model.as_ref().map(|(p, _)| p.id.clone());
+                                let cur_mid = resolved_model
+                                    .as_ref()
+                                    .map(|(_, m)| m.clone())
+                                    .unwrap_or_default();
                                 let signed_in_rbx = self.game.account.active_id().is_some();
 
                                 egui::Popup::menu(&presp)
-                                    .width(292.0)
+                                    .width(308.0)
                                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                     .show(|ui| {
-                                        const W: f32 = 276.0;
+                                        const W: f32 = 292.0;
                                         ui.set_width(W);
 
                                         // Search filter + refresh button
@@ -2021,45 +2426,46 @@ impl Editor {
                                                         || "roblox assistant auto"
                                                             .contains(&filter_lc))
                                                 {
-                                                    let sel = cur_prov == AssistantProvider::Roblox;
+                                                    let sel = cur_pid.is_none();
                                                     if model_picker_row(
                                                         ui,
                                                         ROW_W,
                                                         "Roblox Assistant",
-                                                        Some("auto"),
+                                                        Some("auto · Roblox Quota"),
                                                         sel,
                                                     ) {
-                                                        pick_selection = Some((
-                                                            AssistantProvider::Roblox,
-                                                            "auto".into(),
-                                                        ));
+                                                        pick_selection = Some((None, None));
                                                         close_menu = true;
                                                     }
                                                 }
 
-                                                let mut any_byok = false;
-                                                for prov in [
-                                                    AssistantProvider::Anthropic,
-                                                    AssistantProvider::OpenAI,
-                                                    AssistantProvider::Gemini,
-                                                ] {
-                                                    if !self.assistant.byok.has_credentials_for(prov)
+                                                let mut any_external = false;
+                                                for p in &self.assistant.byok.providers {
+                                                    if !p.enabled
+                                                        || !p.has_credentials(oauth_signed_in)
                                                     {
                                                         continue;
                                                     }
-                                                    any_byok = true;
+                                                    any_external = true;
                                                     ui.add_space(6.0);
                                                     ui.label(
-                                                        RichText::new(
-                                                            prov.label().to_ascii_uppercase(),
-                                                        )
-                                                        .size(10.0)
+                                                        RichText::new(format!(
+                                                            "{} · {} · {}",
+                                                            p.effective_display_name()
+                                                                .to_ascii_uppercase(),
+                                                            p.protocol.short_label(),
+                                                            p.auth_method.billing_badge(),
+                                                        ))
+                                                        .size(9.5)
                                                         .strong()
                                                         .color(text_faint()),
                                                     );
                                                     ui.add_space(2.0);
 
-                                                    if self.assistant.models_loading.contains(&prov)
+                                                    if self
+                                                        .assistant
+                                                        .provider_models_loading
+                                                        .contains(&p.id)
                                                     {
                                                         ui.horizontal(|ui| {
                                                             ui.spinner();
@@ -2069,72 +2475,100 @@ impl Editor {
                                                                     .color(text_muted()),
                                                             );
                                                         });
-                                                    } else if let Some(err) =
-                                                        self.assistant.models_error.get(&prov)
+                                                    }
+                                                    if let Some(err) =
+                                                        self.assistant.provider_models_error.get(&p.id)
                                                     {
                                                         ui.label(
                                                             RichText::new(truncate_label(err, 90))
-                                                                .size(11.0)
-                                                                .color(theme::error()),
+                                                                .size(10.5)
+                                                                .color(theme::warn()),
                                                         );
-                                                    } else if let Some(list) =
-                                                        self.assistant.models.get(&prov)
+                                                    }
+                                                    let mut shown = 0usize;
+                                                    for m in &p.models {
+                                                        if !filter_lc.is_empty()
+                                                            && !m
+                                                                .id
+                                                                .to_ascii_lowercase()
+                                                                .contains(&filter_lc)
+                                                            && !m
+                                                                .display_name
+                                                                .to_ascii_lowercase()
+                                                                .contains(&filter_lc)
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let sel = cur_pid.as_deref()
+                                                            == Some(p.id.as_str())
+                                                            && cur_mid == m.id;
+                                                        let sub = format!(
+                                                            "{} · {} ctx",
+                                                            m.id,
+                                                            format_tokens(u64::from(
+                                                                m.context_window
+                                                            ))
+                                                        );
+                                                        if model_picker_row(
+                                                            ui,
+                                                            ROW_W,
+                                                            m.label(),
+                                                            Some(&sub),
+                                                            sel,
+                                                        ) {
+                                                            pick_selection = Some((
+                                                                Some(p.id.clone()),
+                                                                Some(m.id.clone()),
+                                                            ));
+                                                            close_menu = true;
+                                                        }
+                                                        shown += 1;
+                                                    }
+                                                    if p.models.is_empty()
+                                                        && !p.default_model_id.trim().is_empty()
+                                                        && (filter_lc.is_empty()
+                                                            || p.default_model_id
+                                                                .to_ascii_lowercase()
+                                                                .contains(&filter_lc))
                                                     {
-                                                        let mut shown = 0usize;
-                                                        for m in list {
-                                                            if !filter_lc.is_empty()
-                                                                && !m
-                                                                    .id
-                                                                    .to_ascii_lowercase()
-                                                                    .contains(&filter_lc)
-                                                                && !m
-                                                                    .display_name
-                                                                    .to_ascii_lowercase()
-                                                                    .contains(&filter_lc)
-                                                            {
-                                                                continue;
-                                                            }
-                                                            let sel = cur_prov == prov
-                                                                && cur_model == m.id;
-                                                            let primary = if m.display_name != m.id
-                                                            {
-                                                                m.display_name.as_str()
-                                                            } else {
-                                                                m.id.as_str()
-                                                            };
-                                                            let sub = if m.display_name != m.id {
-                                                                Some(m.id.as_str())
-                                                            } else {
-                                                                None
-                                                            };
-                                                            if model_picker_row(
-                                                                ui, ROW_W, primary, sub, sel,
-                                                            ) {
-                                                                pick_selection =
-                                                                    Some((prov, m.id.clone()));
-                                                                close_menu = true;
-                                                            }
-                                                            shown += 1;
+                                                        let dm = p.default_model_id.trim();
+                                                        let sel = cur_pid.as_deref()
+                                                            == Some(p.id.as_str())
+                                                            && cur_mid == dm;
+                                                        if model_picker_row(
+                                                            ui, ROW_W, dm, None, sel,
+                                                        ) {
+                                                            pick_selection = Some((
+                                                                Some(p.id.clone()),
+                                                                Some(dm.to_string()),
+                                                            ));
+                                                            close_menu = true;
                                                         }
-                                                        if shown == 0 {
-                                                            ui.label(
-                                                                RichText::new(if list.is_empty() {
-                                                                    "No models returned by API key."
-                                                                } else {
-                                                                    "No matching models."
-                                                                })
-                                                                .size(11.0)
-                                                                .color(text_faint()),
-                                                            );
-                                                        }
+                                                        shown += 1;
+                                                    }
+                                                    if shown == 0
+                                                        && !self
+                                                            .assistant
+                                                            .provider_models_loading
+                                                            .contains(&p.id)
+                                                    {
+                                                        ui.label(
+                                                            RichText::new(if p.models.is_empty() {
+                                                                "No models configured — add manually in AI Hub."
+                                                            } else {
+                                                                "No matching models."
+                                                            })
+                                                            .size(11.0)
+                                                            .color(text_faint()),
+                                                        );
                                                     }
                                                 }
 
-                                                if !any_byok {
+                                                if !any_external {
                                                     ui.add_space(6.0);
                                                     ui.label(
                                                         RichText::new(
-                                                            "Add an Anthropic, OpenAI, or Gemini API key to list all models on your key with full MCP access.",
+                                                            "Configure Xingchi, Anthropic, OpenAI/Codex, Gemini, or custom endpoints in AI Hub.",
                                                         )
                                                         .size(11.0)
                                                         .color(text_faint()),
@@ -2147,7 +2581,7 @@ impl Editor {
                                             ui,
                                             W,
                                             "adjustments-horizontal",
-                                            "API keys…",
+                                            "AI Hub & Providers…",
                                             false,
                                         ) {
                                             open_cfg = true;
@@ -2158,12 +2592,16 @@ impl Editor {
                                         }
                                     });
 
-                                if let Some((prov, model_id)) = pick_selection {
-                                    self.assistant.byok.provider = prov;
-                                    if prov.is_byok() {
-                                        self.assistant.byok.set_model_for(prov, model_id);
+                                if let Some((pid_opt, mid_opt)) = pick_selection {
+                                    self.assistant
+                                        .byok
+                                        .select_active(pid_opt.as_deref(), mid_opt.as_deref());
+                                    if let Some(t) = self.assistant.active_thread_mut() {
+                                        t.provider_id = None;
+                                        t.model_id = None;
                                     }
                                     self.assistant.byok.save();
+                                    self.assistant.save_store();
                                     self.assistant.last_error = None;
                                 }
                                 if refresh_models {
@@ -2171,6 +2609,109 @@ impl Editor {
                                 }
                                 if open_cfg {
                                     self.assistant.settings_open = true;
+                                    self.assistant.hub_tab = super::hub_ui::HubTab::Providers;
+                                }
+
+                                // Capability-gated Thinking Level selector pill (only when supported)
+                                if let Some((ref active_p, ref active_mid)) = resolved_model {
+                                    let caps = active_p.thinking_capabilities(active_mid);
+                                    if caps.supports_any() && !caps.supported.is_empty() {
+                                        ui.add_space(4.0);
+                                        let req = self
+                                            .assistant
+                                            .active_thread()
+                                            .map(|t| {
+                                                t.effective_thinking_level(
+                                                    self.assistant.byok.default_thinking,
+                                                )
+                                            })
+                                            .unwrap_or(self.assistant.byok.default_thinking);
+                                        let active_lvl = super::thinking::resolve_thinking_level(
+                                            req,
+                                            &caps,
+                                        )
+                                        .unwrap_or(caps.default_level);
+                                        let t_lbl = active_lvl.short_label();
+                                        let tg = ui.painter().layout_no_wrap(
+                                            t_lbl.into(),
+                                            FontId::proportional(11.0),
+                                            theme::text(),
+                                        );
+                                        let tw = (tg.size().x + 22.0).min(ui.available_width().max(40.0));
+                                        let (tr, tresp) = ui.allocate_exact_size(
+                                            Vec2::new(tw, 26.0),
+                                            Sense::click(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            tr,
+                                            13.0,
+                                            if tresp.hovered() {
+                                                pill_hover()
+                                            } else {
+                                                pill_bg()
+                                            },
+                                        );
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                tr.min.x + 8.0,
+                                                tr.center().y - tg.size().y / 2.0,
+                                            ),
+                                            tg,
+                                            theme::text(),
+                                        );
+                                        let tcr = Rect::from_center_size(
+                                            Pos2::new(tr.max.x - 8.0, tr.center().y + 0.5),
+                                            Vec2::splat(9.0),
+                                        );
+                                        ti::paint(ui.painter(), tcr, "chevron-down", text_muted());
+                                        let mut picked_think: Option<Option<super::thinking::ThinkingLevel>> = None;
+                                        let cur_override = self
+                                            .assistant
+                                            .active_thread()
+                                            .and_then(|t| t.thinking_override);
+                                        egui::Popup::menu(&tresp)
+                                            .width(184.0)
+                                            .close_behavior(
+                                                egui::PopupCloseBehavior::CloseOnClick,
+                                            )
+                                            .show(|ui| {
+                                                const TW: f32 = 168.0;
+                                                ui.set_width(TW);
+                                                ui.label(
+                                                    RichText::new("Reasoning effort")
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(text_faint()),
+                                                );
+                                                ui.add_space(2.0);
+                                                if model_picker_row(
+                                                    ui,
+                                                    TW,
+                                                    "Default",
+                                                    Some(self.assistant.byok.default_thinking.label()),
+                                                    cur_override.is_none(),
+                                                ) {
+                                                    picked_think = Some(None);
+                                                }
+                                                for &lvl in &caps.supported {
+                                                    if model_picker_row(
+                                                        ui,
+                                                        TW,
+                                                        lvl.label(),
+                                                        None,
+                                                        cur_override == Some(lvl),
+                                                    ) {
+                                                        picked_think = Some(Some(lvl));
+                                                    }
+                                                }
+                                            });
+                                        if let Some(ov) = picked_think {
+                                            if let Some(t) = self.assistant.active_thread_mut() {
+                                                t.thinking_override = ov;
+                                            }
+                                            self.assistant.save_store();
+                                        }
+                                    }
                                 }
                             });
                         });
@@ -2213,6 +2754,10 @@ impl Editor {
             strip_ui.set_clip_rect(ui.clip_rect());
 
             let ctx_snap = self.assistant_context_snapshot();
+            let can_revert_compact = self
+                .assistant
+                .active_thread()
+                .is_some_and(|t| !t.compact_markers.is_empty());
             let ring_reserve = 32.0;
             let max_chip_w = (strip_rect.width() - ring_reserve).max(40.0);
 
@@ -2246,7 +2791,7 @@ impl Editor {
                     });
             }
 
-            let mut start_fresh_chat = false;
+            let mut popup_act = ContextPopupAction::None;
             strip_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ring_resp = render_context_ring_btn(ui, &ctx_snap);
                 egui::Popup::menu(&ring_resp)
@@ -2255,14 +2800,19 @@ impl Editor {
                     .show(|ui| {
                         const W: f32 = 232.0;
                         ui.set_width(W);
-                        if render_context_popup_body(ui, W, &ctx_snap) {
-                            start_fresh_chat = true;
+                        let act =
+                            render_context_popup_body(ui, W, &ctx_snap, can_revert_compact);
+                        if act != ContextPopupAction::None {
+                            popup_act = act;
                             ui.close();
                         }
                     });
             });
-            if start_fresh_chat {
-                self.assistant.new_thread();
+            match popup_act {
+                ContextPopupAction::NewChat => self.assistant.new_thread(),
+                ContextPopupAction::CompactNow => self.assistant_trigger_manual_compact(None),
+                ContextPopupAction::RevertCompact => self.assistant_revert_last_compact(),
+                ContextPopupAction::None => {}
             }
         }
     }
@@ -2492,8 +3042,18 @@ fn layout_ellipsized_single_line(
 }
 
 fn render_user_bubble(ui: &mut egui::Ui, text: &str, max_w: f32) {
+    render_user_bubble_sized(ui, text, max_w, 13.0, (12, 8));
+}
+
+fn render_user_bubble_sized(
+    ui: &mut egui::Ui,
+    text: &str,
+    max_w: f32,
+    body_size: f32,
+    pad: (i8, i8),
+) {
     let bubble_max_w = (max_w * 0.84).max(120.0);
-    let font = FontId::proportional(13.0);
+    let font = FontId::proportional(body_size);
     let galley = ui
         .painter()
         .layout(text.to_string(), font.clone(), text_bright(), bubble_max_w);
@@ -2502,7 +3062,7 @@ fn render_user_bubble(ui: &mut egui::Ui, text: &str, max_w: f32) {
         Frame::new()
             .fill(user_bubble_bg())
             .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(12, 8))
+            .inner_margin(Margin::symmetric(pad.0, pad.1))
             .show(ui, |ui| {
                 ui.set_width(text_w);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -3286,7 +3846,7 @@ fn context_ring_color(fraction: f32) -> Color32 {
     }
 }
 
-fn format_tokens(n: u64) -> String {
+pub(crate) fn format_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.2}M", n as f64 / 1_000_000.0)
     } else if n >= 10_000 {
@@ -3342,7 +3902,20 @@ fn render_context_ring_btn(ui: &mut egui::Ui, snap: &ContextSnapshot) -> egui::R
     ))
 }
 
-fn render_context_popup_body(ui: &mut egui::Ui, width: f32, snap: &ContextSnapshot) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextPopupAction {
+    None,
+    NewChat,
+    CompactNow,
+    RevertCompact,
+}
+
+fn render_context_popup_body(
+    ui: &mut egui::Ui,
+    width: f32,
+    snap: &ContextSnapshot,
+    can_revert: bool,
+) -> ContextPopupAction {
     let pct = snap.fraction * 100.0;
     let ring_col = context_ring_color(snap.fraction);
     let remaining = snap.max_tokens.saturating_sub(snap.used_tokens);
@@ -3365,9 +3938,10 @@ fn render_context_popup_body(ui: &mut egui::Ui, width: f32, snap: &ContextSnapsh
     });
 
     let sub = format!(
-        "{} · {}",
-        truncate_label(&snap.model_label, 28),
-        if snap.exact { "exact" } else { "estimated" }
+        "{} · {}{}",
+        truncate_label(&snap.model_label, 26),
+        if snap.exact { "exact" } else { "estimated" },
+        if snap.effective_cap_override { " · capped" } else { "" }
     );
     ui.label(RichText::new(sub).size(10.5).color(text_faint()));
     ui.add_space(6.0);
@@ -3425,6 +3999,14 @@ fn render_context_popup_body(ui: &mut egui::Ui, width: f32, snap: &ContextSnapsh
         &format!("{} tokens", format_tokens(remaining)),
         text_muted(),
     );
+    if snap.auto_compact_enabled && snap.compact_threshold_tokens > 0 {
+        context_kv_row(
+            ui,
+            "Auto-compact",
+            &format!("at ~{}", format_tokens(snap.compact_threshold_tokens)),
+            text_muted(),
+        );
+    }
     if let Some(inp) = snap.last_input {
         let val = if let Some(cached) = snap.cache_read.filter(|&c| c > 0) {
             format!("{} ({} cached)", format_tokens(inp), format_tokens(cached))
@@ -3447,7 +4029,16 @@ fn render_context_popup_body(ui: &mut egui::Ui, width: f32, snap: &ContextSnapsh
 
     ui.add_space(4.0);
     ui.separator();
-    menu_row_btn(ui, width, "edit", "Start new chat", false)
+    if menu_row_btn(ui, width, "adjustments-horizontal", "Compact now", false) {
+        return ContextPopupAction::CompactNow;
+    }
+    if can_revert && menu_row_btn(ui, width, "refresh", "Revert last compact", false) {
+        return ContextPopupAction::RevertCompact;
+    }
+    if menu_row_btn(ui, width, "edit", "Start new chat", false) {
+        return ContextPopupAction::NewChat;
+    }
+    ContextPopupAction::None
 }
 
 fn context_kv_row(ui: &mut egui::Ui, label: &str, value: &str, value_col: Color32) {
@@ -3601,14 +4192,15 @@ fn friendly_error_text(raw: &str) -> String {
     truncate_label(raw, 180)
 }
 
-/// Full GitHub-Flavored Markdown renderer for assistant messages:
-/// fenced code blocks (with Copy), GFM tables, headings (#..######),
-/// bullet/numbered/task lists with hanging indents, blockquotes, horizontal
-/// rules, and inline bold/italic/bold-italic/strikethrough/code/links.
 fn render_markdown(ui: &mut egui::Ui, text: &str) {
+    render_markdown_sized(ui, text, 13.0, 11.5);
+}
+
+fn render_markdown_sized(ui: &mut egui::Ui, text: &str, body_size: f32, code_size: f32) {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     let mut i = 0usize;
     let mut block_idx = 0usize;
+    let heading_scale = body_size / 13.0;
 
     while i < lines.len() {
         let line = lines[i];
@@ -3629,7 +4221,7 @@ fn render_markdown(ui: &mut egui::Ui, text: &str) {
                 code_buf.push_str(lines[i]);
                 i += 1;
             }
-            render_code_block(ui, lang, &code_buf, block_idx);
+            render_code_block(ui, lang, &code_buf, block_idx, code_size);
             block_idx += 1;
             continue;
         }
@@ -3657,7 +4249,7 @@ fn render_markdown(ui: &mut egui::Ui, text: &str) {
 
         // 4. Headings (# .. ######)
         if let Some((level, heading_text)) = parse_heading(trimmed) {
-            let (top_sp, size) = match level {
+            let (top_sp, base_sz) = match level {
                 1 => (8.0, 16.0),
                 2 => (7.0, 14.8),
                 3 => (6.0, 13.8),
@@ -3665,7 +4257,7 @@ fn render_markdown(ui: &mut egui::Ui, text: &str) {
                 _ => (4.0, 12.5),
             };
             ui.add_space(top_sp);
-            let job = build_inline_job(heading_text, size, text_bright(), true);
+            let job = build_inline_job(heading_text, base_sz * heading_scale, text_bright(), true);
             ui.add(egui::Label::new(job).wrap());
             ui.add_space(2.0);
             i += 1;
@@ -3710,34 +4302,34 @@ fn render_markdown(ui: &mut egui::Ui, text: &str) {
                     break;
                 }
             }
-            render_blockquote(ui, &quote_lines);
+            render_blockquote(ui, &quote_lines, body_size);
             block_idx += 1;
             continue;
         }
 
         // 7. Task list item (- [ ] / - [x])
         if let Some((indent_lvl, checked, rest)) = parse_task_item(line) {
-            render_task_item(ui, indent_lvl, checked, rest);
+            render_task_item(ui, indent_lvl, checked, rest, body_size);
             i += 1;
             continue;
         }
 
         // 8. Bullet list item (- / * / +)
         if let Some((indent_lvl, rest)) = parse_bullet_item(line) {
-            render_bullet_item(ui, indent_lvl, rest);
+            render_bullet_item(ui, indent_lvl, rest, body_size);
             i += 1;
             continue;
         }
 
         // 9. Ordered list item (1. / 2) )
         if let Some((indent_lvl, num_label, rest)) = parse_ordered_item(line) {
-            render_ordered_item(ui, indent_lvl, num_label, rest);
+            render_ordered_item(ui, indent_lvl, num_label, rest, body_size);
             i += 1;
             continue;
         }
 
         // 10. Regular paragraph line
-        render_inline_markdown(ui, line);
+        render_inline_markdown_sized(ui, line, body_size);
         i += 1;
     }
 }
@@ -4099,7 +4691,7 @@ fn render_table_cell(
     });
 }
 
-fn render_blockquote(ui: &mut egui::Ui, quote_lines: &[&str]) {
+fn render_blockquote(ui: &mut egui::Ui, quote_lines: &[&str], body_size: f32) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let start_y = ui.cursor().min.y;
@@ -4109,7 +4701,7 @@ fn render_blockquote(ui: &mut egui::Ui, quote_lines: &[&str]) {
                 if ql.trim().is_empty() {
                     ui.add_space(4.0);
                 } else {
-                    let job = build_inline_job(ql, 12.5, text_muted(), false);
+                    let job = build_inline_job(ql, (body_size - 0.5).max(10.0), text_muted(), false);
                     ui.add(egui::Label::new(job).wrap());
                 }
             }
@@ -4126,7 +4718,13 @@ fn render_blockquote(ui: &mut egui::Ui, quote_lines: &[&str]) {
     ui.add_space(4.0);
 }
 
-fn render_task_item(ui: &mut egui::Ui, indent_lvl: usize, checked: bool, rest: &str) {
+fn render_task_item(
+    ui: &mut egui::Ui,
+    indent_lvl: usize,
+    checked: bool,
+    rest: &str,
+    body_size: f32,
+) {
     let indent = (indent_lvl.min(4) as f32) * 14.0;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -4141,33 +4739,49 @@ fn render_task_item(ui: &mut egui::Ui, indent_lvl: usize, checked: bool, rest: &
             ti::paint(ui.painter(), icon_r, "square", text_muted());
         }
         let text_col = if checked { text_muted() } else { theme::text() };
-        let job = build_inline_job(rest, 13.0, text_col, false);
+        let job = build_inline_job(rest, body_size, text_col, false);
         ui.add(egui::Label::new(job).wrap());
     });
 }
 
-fn render_bullet_item(ui: &mut egui::Ui, indent_lvl: usize, rest: &str) {
+fn render_bullet_item(ui: &mut egui::Ui, indent_lvl: usize, rest: &str, body_size: f32) {
     let indent = (indent_lvl.min(4) as f32) * 14.0;
-    let bullet = if indent_lvl % 2 == 0 { "•" } else { "◦" };
+    let bullet = if indent_lvl % 2 == 0 { "•" } else { "-" };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(4.0 + indent);
-        ui.label(RichText::new(bullet).size(13.0).color(text_muted()));
-        render_inline_markdown(ui, rest);
+        ui.label(RichText::new(bullet).size(body_size).color(text_muted()));
+        render_inline_markdown_sized(ui, rest, body_size);
     });
 }
 
-fn render_ordered_item(ui: &mut egui::Ui, indent_lvl: usize, num_label: &str, rest: &str) {
+fn render_ordered_item(
+    ui: &mut egui::Ui,
+    indent_lvl: usize,
+    num_label: &str,
+    rest: &str,
+    body_size: f32,
+) {
     let indent = (indent_lvl.min(4) as f32) * 14.0;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(2.0 + indent);
-        ui.label(RichText::new(num_label).size(12.5).color(text_muted()));
-        render_inline_markdown(ui, rest);
+        ui.label(
+            RichText::new(num_label)
+                .size((body_size - 0.5).max(10.0))
+                .color(text_muted()),
+        );
+        render_inline_markdown_sized(ui, rest, body_size);
     });
 }
 
-fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str, block_idx: usize) {
+fn render_code_block(
+    ui: &mut egui::Ui,
+    lang: &str,
+    code: &str,
+    block_idx: usize,
+    code_size: f32,
+) {
     ui.add_space(5.0);
     Frame::new()
         .fill(code_bg())
@@ -4206,7 +4820,7 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str, block_idx: usize
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(code)
-                                    .font(FontId::monospace(11.5))
+                                    .font(FontId::monospace(code_size))
                                     .color(Color32::from_rgb(208, 216, 232)),
                             );
                         });
@@ -4215,8 +4829,8 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str, block_idx: usize
     ui.add_space(5.0);
 }
 
-fn render_inline_markdown(ui: &mut egui::Ui, line: &str) {
-    let job = build_inline_job(line, 13.0, theme::text(), false);
+fn render_inline_markdown_sized(ui: &mut egui::Ui, line: &str, body_size: f32) {
+    let job = build_inline_job(line, body_size, theme::text(), false);
     ui.add(egui::Label::new(job).wrap());
 }
 
@@ -4530,6 +5144,7 @@ mod tests {
                 model_name: None,
                 context_note: None,
                 thinking_expanded: false,
+                reasoning_echo: None,
             },
             super::super::ChatMessage {
                 id: "a1".into(),
@@ -4542,6 +5157,7 @@ mod tests {
                 model_name: None,
                 context_note: None,
                 thinking_expanded: false,
+                reasoning_echo: None,
             },
             super::super::ChatMessage {
                 id: "a2".into(),
@@ -4554,6 +5170,7 @@ mod tests {
                 model_name: None,
                 context_note: None,
                 thinking_expanded: false,
+                reasoning_echo: None,
             },
             super::super::ChatMessage {
                 id: "a3".into(),
@@ -4566,6 +5183,7 @@ mod tests {
                 model_name: None,
                 context_note: None,
                 thinking_expanded: false,
+                reasoning_echo: None,
             },
         ];
         let segs = build_transcript_segments("thr1", &msgs, None);
@@ -4807,6 +5425,7 @@ mod tests {
             model_name: None,
             context_note: None,
             thinking_expanded: false,
+            reasoning_echo: None,
         }];
         let steps = vec![
             ActivityStep::Tool { msg_idx: 0, tool_idx: 0 },
