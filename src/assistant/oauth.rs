@@ -742,6 +742,25 @@ pub fn fetch_oidc_discovery(issuer: &str) -> Result<OidcDiscovery, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn generate_host_uuid() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "OS CSPRNG failure generating OpenAI OAuth host ID.".to_string())?;
+    // RFC 4122 UUIDv4 variant/version bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "urn:uuid:{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15]
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn ensure_registered_client(
     issuer: &str,
     _discovery: &OidcDiscovery,
@@ -759,7 +778,7 @@ pub fn ensure_registered_client(
     let ext_agent_host_id = if let Some(id) = secrets::load_secret(host_slot) {
         id
     } else {
-        let id = format!("urn:uuid:{}", generate_random_urlsafe(24)?);
+        let id = generate_host_uuid()?;
         secrets::save_secret(host_slot, &id)?;
         id
     };
@@ -1332,7 +1351,7 @@ fn run_native_pkce_flow(
     let callback = validate_callback_details(&callback_target, &redirect_uri, &challenge.state)?;
     let issued_client_id = if client.client_id == "dynamic_agent_client" {
         callback.client_id.as_deref()
-            .filter(|id| id.starts_with("oaiapp_"))
+            .filter(|id| !id.is_empty() && *id != "dynamic_agent_client")
             .ok_or_else(|| "OpenAI did not return the issued client_id for first-time registration.".to_string())?
             .to_string()
     } else {
@@ -1415,26 +1434,55 @@ mod tests {
             revocation_endpoint: None,
             registration_endpoint: None,
         };
-        let ch = build_auth_challenge(&disc, "client_123", "http://127.0.0.1:45123/auth/callback")
-            .unwrap();
-        assert!(ch.authorize_url.contains("code_challenge_method=S256"));
-        assert!(ch.authorize_url.contains("chatgpt.tokens.use.direct"));
+        let ch = build_agent_auth_challenge(
+            &disc,
+            "dynamic_agent_client",
+            "http://127.0.0.1:45123/auth/callback",
+            "urn:uuid:12345678-1234-4234-8234-123456789abc",
+            None,
+            None,
+        )
+        .unwrap();
+        let url = url::Url::parse(&ch.authorize_url).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("client_id").map(String::as_str), Some("dynamic_agent_client"));
+        assert_eq!(query.get("agent_name_hint").map(String::as_str), Some("Rustudio"));
+        assert_eq!(query.get("ext_agent_host_id").map(String::as_str), Some("urn:uuid:12345678-1234-4234-8234-123456789abc"));
+        assert_eq!(query.get("resource").map(String::as_str), Some(OPENAI_SIWC_RESOURCE));
+        assert!(query.get("scope").unwrap().contains("chatgpt.tokens.use.direct"));
+        assert!(query.get("scope").unwrap().contains("resource.invoke"));
         assert_eq!(ch.code_challenge, pkce_s256_challenge(&ch.code_verifier));
+
+        let returning = build_agent_auth_challenge(
+            &disc,
+            "oaiapp_issued",
+            "http://127.0.0.1:45123/auth/callback",
+            "urn:uuid:12345678-1234-4234-8234-123456789abc",
+            Some("old-id-token"),
+            Some("person@example.com"),
+        )
+        .unwrap();
+        assert!(returning.authorize_url.contains("id_token_hint=old-id-token"));
+        assert!(returning.authorize_url.contains("login_hint=person%40example.com"));
+        assert!(!returning.authorize_url.contains("agent_name_hint"));
 
         assert!(build_auth_challenge(&disc, "client_123", "https://evil.example/cb").is_err());
         assert!(build_auth_challenge(&disc, "client_123", "http://127.0.0.1:45123/wrong").is_err());
+        assert!(build_auth_challenge(&disc, "client_123", "http://localhost:45123/auth/callback").is_err());
     }
 
     #[test]
     fn callback_validation_protects_against_csrf_and_errors() {
         let redirect = "http://127.0.0.1:51234/auth/callback";
-        let code = validate_callback_request(
-            "/auth/callback?code=auth_code_99&state=state_abc",
+        let callback = validate_callback_details(
+            "/auth/callback?code=auth_code_99&state=state_abc&client_id=oaiapp_issued&scope=openid+resource.invoke",
             redirect,
             "state_abc",
         )
         .unwrap();
-        assert_eq!(code, "auth_code_99");
+        assert_eq!(callback.code, "auth_code_99");
+        assert_eq!(callback.client_id.as_deref(), Some("oaiapp_issued"));
+        assert_eq!(callback.scope.as_deref(), Some("openid resource.invoke"));
 
         // State mismatch triggers CSRF rejection
         let err = validate_callback_request(
@@ -1461,6 +1509,33 @@ mod tests {
         )
         .unwrap_err();
         assert!(denied.contains("access_denied"));
+    }
+
+    #[test]
+    fn openai_host_identifier_is_a_stable_uuidv4_urn() {
+        let first = generate_host_uuid().unwrap();
+        let second = generate_host_uuid().unwrap();
+        assert!(first.starts_with("urn:uuid:"));
+        assert_eq!(first.len(), "urn:uuid:xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".len());
+        assert_ne!(first, second);
+        assert_eq!(first.as_bytes()[19], b'4');
+    }
+
+    #[test]
+    fn first_time_registration_does_not_call_an_undocumented_registration_endpoint() {
+        let disc = OidcDiscovery {
+            issuer: OPENAI_ISSUER.into(),
+            authorization_endpoint: "https://auth.openai.com/api/accounts/authorize".into(),
+            token_endpoint: "https://auth.openai.com/api/accounts/oauth/token".into(),
+            jwks_uri: "https://auth.openai.com/.well-known/jwks.json".into(),
+            revocation_endpoint: None,
+            registration_endpoint: None,
+        };
+        let client = ensure_registered_client(OPENAI_ISSUER, &disc).unwrap();
+        assert_eq!(client.client_id, "dynamic_agent_client");
+        assert!(client.ext_agent_host_id.starts_with("urn:uuid:"));
+        let again = ensure_registered_client(OPENAI_ISSUER, &disc).unwrap();
+        assert_eq!(client.ext_agent_host_id, again.ext_agent_host_id);
     }
 
     #[test]
