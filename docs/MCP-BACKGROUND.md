@@ -34,8 +34,7 @@ after iOS would normally suspend it.
    remain active; disconnecting the last client stops it.
 5. The update payload is deliberately discarded. Rustudio does not read,
    store, log, or transmit coordinates or other location fields.
-6. When the last MCP client disconnects, the relay disconnects, the app returns
-   to the foreground, either MCP switch is disabled, or the app terminates,
+6. When the last MCP client disconnects, the relay disconnects, either MCP switch is disabled, or the app terminates,
    Rustudio cancels the task and invalidates the background activity session.
    Disabling the option also invalidates its explicit service session.
 
