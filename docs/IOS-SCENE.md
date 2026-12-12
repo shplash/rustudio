@@ -5,10 +5,20 @@ puts the app on UIKit's scene-based life cycle. The code is
 `tools/ios/Info.plist`, `tools/ios/Sources/SceneDelegate.swift` and the iOS
 part of `vendor/winit` (patched, marked rustudio).
 
-## Status: implemented; build and device test not run yet
+## Status: compiled in CI; not run on a device
 
-The change is in the working tree. Nothing is committed or pushed, so the
-Xcode 27 build has not compiled it, and no build has run on a device.
+The change is committed (`7ba211c`) and the `xcode-27` workflow built it: job
+`150688190630`, 9m45s, `BUILD SUCCEEDED`, IPA `rustudio-0.11.0-ios.ipa` (about
+38 MiB, uploaded as `rustudio-ios-recording-ipa`). The job's check printed the
+scene manifest from the IPA's `Info.plist`
+(`UISceneDelegateClassName` → `RustudioSceneDelegate`), found
+`RustudioSceneDelegate` in the binary and `UISceneWillConnectNotification` in
+it, and its Swift compile line lists `SceneDelegate.swift` beside the other
+bridges. So the Rust iOS library (the patched winit included) and the Swift
+scene delegate compile, and the manifest reaches the IPA.
+
+Not run: nothing has launched on a phone, so the crash being gone, the window
+appearing in the scene, and the regression list below are still untested.
 
 ## The crash, exactly
 
@@ -127,10 +137,13 @@ step now also checks:
 - `UISceneWillConnectNotification` in the binary (the winit scene observer, so
   the window really has a scene to join).
 
+That step passed on job `150688190630`: it printed the manifest from the IPA,
+and both the delegate class and the notification were found.
+
 Then, on the iPhone 15 Pro (iOS 27.0.1), the launch and regression checks:
 launch, the editor renders, a project opens, touch works, Play works,
 backgrounding and reopening work, the screenshot tool works, `screen_capture`
-still wins, and installing through both Feather and LiveContainer.
+still works, and installing through both Feather and LiveContainer.
 
 ## Upstream, and when this patch goes
 
