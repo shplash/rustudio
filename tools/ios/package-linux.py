@@ -25,17 +25,21 @@ DEV = Path(sys.argv[1])
 SWIFT = DEV / "swift/usr"
 FRONTEND = DEV / "swift-frontend/usr/bin/swift-frontend"
 TARGET = f"arm64-apple-ios{MIN_OS}"
+# Every source in Sources/, so a new Swift file is compiled without touching
+# this script. Each file gets its own object and its own cache key.
+SWIFT_SOURCES = tuple(sorted(p.name for p in (IOS / "Sources").glob("*.swift")))
 
 
 def run(*args):
     subprocess.run(args, check=True)
 
 
-def compile_bridge(build):
-    # Cache the single Swift compilation, including SDK and compiler identity.
-    source = IOS / "Sources/IosBridge.swift"
-    obj = OUT / "bridge.o"
-    stamp = OUT / "bridge.key"
+def compile_bridge(build, name):
+    # Cache each Swift compilation, including SDK and compiler identity. Each file
+    # is compiled on its own: neither file uses the other's Swift declarations.
+    source = IOS / "Sources" / name
+    obj = OUT / f"{source.stem}.o"
+    stamp = OUT / f"{source.stem}.key"
     cmd = [
         SWIFT / "bin/swiftc",
         "-driver-use-frontend-path",
@@ -61,14 +65,14 @@ def compile_bridge(build):
         source.read_bytes() + repr((cmd, build, FRONTEND.stat().st_mtime_ns)).encode()
     ).hexdigest()
     if not obj.exists() or not stamp.exists() or stamp.read_text() != key:
-        print("Compiling Swift bridge", flush=True)
-        run(*cmd, "-o", OUT / "bridge-new.o")
-        (OUT / "bridge-new.o").replace(obj)
+        print(f"Compiling {name}", flush=True)
+        run(*cmd, "-o", OUT / f"{source.stem}-new.o")
+        (OUT / f"{source.stem}-new.o").replace(obj)
         stamp.write_text(key)
     return obj
 
 
-def link(app, sdk_version, bridge):
+def link(app, sdk_version, bridges):
     main = OUT / "main.o"
     run(
         "clang",
@@ -109,8 +113,11 @@ def link(app, sdk_version, bridge):
         "-o",
         app / "Rustudio",
         main,
-        bridge,
+        *bridges,
         OUT / "cargo/aarch64-apple-ios/release/librustudio_ios.a",
+        # Weak, so the app still launches on iOS 15-26, where ScreenCaptureKit lacks these symbols.
+        "-weak_framework",
+        "ScreenCaptureKit",
         *(arg for name in frameworks for arg in ("-framework", name)),
         "-lSystem",
         "-lobjc",
@@ -233,12 +240,12 @@ def main():
             ],
         )
     )
-    bridge = compile_bridge(build)
+    bridges = [compile_bridge(build, name) for name in SWIFT_SOURCES]
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         stage = Path(tmp)
         app = stage / "Payload/Rustudio.app"
         app.mkdir(parents=True)
-        link(app, sdk_version, bridge)
+        link(app, sdk_version, bridges)
         info = plistlib.loads((IOS / "Info.plist").read_bytes())
         # Use the system launch screen instead of requiring Xcode's storyboard compiler.
         info.pop("UILaunchStoryboardName", None)
