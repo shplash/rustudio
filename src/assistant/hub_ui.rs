@@ -596,6 +596,9 @@ impl Editor {
                 ));
             }
 
+            egui::CollapsingHeader::new("Add a custom provider")
+                .default_open(false)
+                .show(ui, |ui| {
             ui.add_space(8.0);
             ui.label(RichText::new("Add Custom Provider").size(12.0).strong().color(theme::text()));
             ui.add_space(4.0);
@@ -673,6 +676,7 @@ impl Editor {
                     }
                 }
             });
+                });
         });
 
         ui.add_space(10.0);
