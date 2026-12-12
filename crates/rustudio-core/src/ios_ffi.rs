@@ -58,6 +58,21 @@ unsafe extern "C" {
     /// The recording state as JSON: `state`, `id`, `file` (its name in the
     /// app's Documents/Recordings folder), `bytes`, `error`, `stopReason`.
     fn rustudio_ios_recording_status() -> *mut c_char;
+
+    /// ScreenCaptureKit live screen frames (`LiveFrameBridge.swift`): 0 started,
+    /// 1 iOS below 27 (or an SDK without ScreenCaptureKit), 2 already picking,
+    /// starting or streaming, 4 stop with nothing running, 5 screen capture not
+    /// allowed on this device.
+    fn rustudio_ios_live_start() -> i32;
+    fn rustudio_ios_live_stop() -> i32;
+    /// The stream state as JSON: `state` (idle / picking / starting /
+    /// streaming / failed), `frames`, and when frames have arrived `width`,
+    /// `height` and `ageMs`, else `error`.
+    fn rustudio_ios_live_status() -> *mut c_char;
+    /// The latest frame as JSON: the status above plus `image` (the frame as
+    /// base64 JPEG), `mimeType` and `bytes`; without a frame, the status alone.
+    fn rustudio_ios_live_frame() -> *mut c_char;
+
     fn rustudio_ios_fallback_fonts() -> *mut c_char;
     fn rustudio_ios_is_ipad() -> bool;
     fn rustudio_ios_has_hardware_keyboard() -> bool;
@@ -248,6 +263,77 @@ pub fn recording_status() -> Option<String> {
     take_owned_string(unsafe { rustudio_ios_recording_status() })
 }
 
+/// Why live screen frames aren't running, as `LiveFrameBridge.swift` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveScreenError {
+    /// iOS below 27, or an SDK without ScreenCaptureKit.
+    Unsupported,
+    /// The picker is up, or the stream is starting or streaming.
+    Busy,
+    /// Stop with no picker and no stream.
+    NotStreaming,
+    /// Screen capture is not allowed on this device.
+    Unavailable,
+    Other(i32),
+}
+
+impl LiveScreenError {
+    /// None when the call succeeded.
+    pub fn from_code(code: i32) -> Option<LiveScreenError> {
+        Some(match code {
+            0 => return None,
+            1 => LiveScreenError::Unsupported,
+            2 => LiveScreenError::Busy,
+            4 => LiveScreenError::NotStreaming,
+            5 => LiveScreenError::Unavailable,
+            other => LiveScreenError::Other(other),
+        })
+    }
+
+    /// What the person is told, in the words the rest of the editor uses.
+    pub fn message(self) -> String {
+        match self {
+            LiveScreenError::Unsupported => {
+                "Live screen frames need iOS 27 or later (ScreenCaptureKit)".into()
+            }
+            LiveScreenError::Busy => {
+                "Live screen frames are already picking, starting or streaming".into()
+            }
+            LiveScreenError::NotStreaming => {
+                "No live screen stream is running: call screen_capture_start first".into()
+            }
+            LiveScreenError::Unavailable => {
+                "Screen capture is not allowed for Rustudio on this device".into()
+            }
+            LiveScreenError::Other(code) => format!("Live screen frames failed ({code})"),
+        }
+    }
+}
+
+/// Asks the person, in Apple's system picker, which window to share, then
+/// starts sending frames.
+pub fn live_screen_start() -> Option<LiveScreenError> {
+    LiveScreenError::from_code(unsafe { rustudio_ios_live_start() })
+}
+
+/// Stops the frames and forgets the last one.
+pub fn live_screen_stop() -> Option<LiveScreenError> {
+    LiveScreenError::from_code(unsafe { rustudio_ios_live_stop() })
+}
+
+/// The stream's state as JSON (`state`, `frames`, `width`, `height`, `ageMs`,
+/// `error`), or None when the bridge returned nothing.
+pub fn live_screen_status() -> Option<String> {
+    take_owned_string(unsafe { rustudio_ios_live_status() })
+}
+
+/// The latest frame as JSON: the status plus `image` (base64 JPEG),
+/// `mimeType` and `bytes`. Without a frame it is the status alone, so the
+/// caller can say why there is none.
+pub fn live_screen_frame() -> Option<String> {
+    take_owned_string(unsafe { rustudio_ios_live_frame() })
+}
+
 pub fn fallback_font_files() -> Vec<String> {
     let Some(raw) = take_owned_string(unsafe { rustudio_ios_fallback_fonts() }) else {
         return Vec::new();
@@ -367,5 +453,59 @@ mod recording_tests {
         }
         assert!(RecordingError::Busy.message().contains("already"));
         assert!(RecordingError::Other(-5803).message().contains("-5803"));
+    }
+}
+
+#[cfg(test)]
+mod live_screen_tests {
+    use super::LiveScreenError;
+
+    /// Every code `LiveFrameBridge.swift` returns maps to one error, and 0 is
+    /// the only success. Live frames need no storage, so 3 (the recorder's
+    /// "less free space" code) isn't one of theirs and stays `Other`.
+    #[test]
+    fn codes_map_to_errors() {
+        assert_eq!(LiveScreenError::from_code(0), None);
+        assert_eq!(
+            LiveScreenError::from_code(1),
+            Some(LiveScreenError::Unsupported)
+        );
+        assert_eq!(LiveScreenError::from_code(2), Some(LiveScreenError::Busy));
+        assert_eq!(
+            LiveScreenError::from_code(4),
+            Some(LiveScreenError::NotStreaming)
+        );
+        assert_eq!(
+            LiveScreenError::from_code(5),
+            Some(LiveScreenError::Unavailable)
+        );
+        assert_eq!(LiveScreenError::from_code(3), Some(LiveScreenError::Other(3)));
+        // A code the bridge doesn't define is still reported, not dropped.
+        assert_eq!(
+            LiveScreenError::from_code(-5803),
+            Some(LiveScreenError::Other(-5803))
+        );
+    }
+
+    /// Each error says what to do next, and none of them claims a frame was
+    /// captured.
+    #[test]
+    fn messages_say_what_happened() {
+        for error in [
+            LiveScreenError::Unsupported,
+            LiveScreenError::Busy,
+            LiveScreenError::NotStreaming,
+            LiveScreenError::Unavailable,
+            LiveScreenError::Other(-5803),
+        ] {
+            let message = error.message();
+            assert!(!message.is_empty());
+            assert!(!message.to_lowercase().contains("captured"));
+        }
+        assert!(LiveScreenError::Busy.message().contains("already"));
+        assert!(LiveScreenError::NotStreaming
+            .message()
+            .contains("screen_capture_start"));
+        assert!(LiveScreenError::Other(-5803).message().contains("-5803"));
     }
 }

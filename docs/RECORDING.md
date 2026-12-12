@@ -4,14 +4,16 @@ Implementation of native recording in `tools/ios/Sources/RecordingBridge.swift`.
 The source investigation that came first is in
 [RECORDING-INVESTIGATION.md](RECORDING-INVESTIGATION.md).
 
-## Status: implemented, not yet compiled or run
+## Status: implemented, built in CI, not run on a device
 
-Nothing here has been compiled, installed or recorded on a device. The build
-toolchain (Swift, the Darwin SDK, `xcrun`, `ld64.lld`) is not present in the
-environment where this was written and there is no shell there, so
-`tools/ios/bundle-linux.sh` was never run. Every claim below is either a
-statement about source or about Apple's published documentation, and each one
-says which.
+- **Built.** The `xcode-27` workflow built this file, and its IPA links
+  `ScreenCaptureKit` with `RustudioRecordingBridge` symbols in it (job
+  `150638271892` on `d1527f1`, `minos 15.0`, `sdk 27.2`). That run's step then
+  failed on its own check, which read `otool -l` where the platform is printed
+  by number (`platform 2`); it now reads `otool -lv` and checks both bridges.
+- **Not run.** Nothing here has been recorded on a device, so every statement
+  about behaviour is either about the source or about Apple's published
+  documentation, and each one says which.
 
 ## The API, and why it is supported on the target device
 
@@ -93,10 +95,14 @@ The file is checked for existence and a non-zero size before the state becomes
   `tools/ios/Info.plist`, so the file appears in the Files app under Rustudio
   without a new export path. Retention is manual: nothing is deleted, and a
   failed recording removes only its own partial file.
-- **Weak link.** `-weak_framework ScreenCaptureKit` in `project.yml` and in
-  `ld64.lld`. `ld64.lld` supports the flag (LLVM `lld/MachO/Options.td`). Every
-  type used is iOS 27 and the deployment target is 15, so a strong link could
-  stop the app launching on iOS 15-26.
+- **Weak link.** `ld64.lld` takes `-weak_framework ScreenCaptureKit`, and
+  `package-linux.py` passes it only where the SDK has the framework. Every type
+  used is iOS 27 and the deployment target is 15, so a strong link could stop
+  the app launching on iOS 15-26. The Xcode-built IPA links it weakly as well:
+  the CI run's `otool -L` reports `ScreenCaptureKit (…, weak)`. `project.yml`
+  carries no `-weak_framework` line: the fallback build's iPhoneOS 26.5 SDK has
+  no such framework to name, so the flag stays in `package-linux.py`, which
+  checks the SDK first.
 - **`@available(iOS 27.0, *)` plus a runtime guard in each C entry point**, so
   iOS 15-26 keeps working and `start` reports "unsupported" there.
 - **Serial queue owns all state**, so there is no lock and no state read across
@@ -122,8 +128,10 @@ read the state and file name through `recording_status`.
 - `tools/ios/package-linux.py`: `SWIFT_SOURCES` now globs `Sources/*.swift`, so
   a new file is compiled without editing the script; each file keeps its own
   object and cache key; `link` takes the object list; `-weak_framework
-  ScreenCaptureKit`.
-- `tools/ios/project.yml`: `-weak_framework` `ScreenCaptureKit`.
+  ScreenCaptureKit` where the SDK has it.
+- `tools/ios/project.yml`: unchanged in the end. An explicit `-weak_framework`
+  line was added, then removed because the fallback build's SDK has no
+  ScreenCaptureKit to name; the Xcode build links it weakly without the line.
 - `crates/rustudio-core/src/ios_ffi.rs`: declarations, `RecordingError` (codes
   0-5 with the messages the editor shows) and `recording_start`,
   `recording_stop`, `recording_status`. Gated by `#[cfg(target_os = "ios")]`

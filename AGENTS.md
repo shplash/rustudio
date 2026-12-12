@@ -57,6 +57,9 @@ The rest of `docs/`:
 - [docs/RECORDING.md](docs/RECORDING.md): the native iOS gameplay recorder
   (`tools/ios/Sources/RecordingBridge.swift`, ScreenCaptureKit) and what still
   needs a physical device.
+- [docs/LIVE-SCREEN.md](docs/LIVE-SCREEN.md): live screen frames for the MCP
+  tools (`tools/ios/Sources/LiveFrameBridge.swift`, ScreenCaptureKit): what a
+  frame shows, what it doesn't, and what still needs a physical device.
 - [docs/TEAMCREATE.md](docs/TEAMCREATE.md), [docs/AUTH.md](docs/AUTH.md):
   Team Create and sign-in.
 - `checks/parity/`: per-area notes and results comparing rustudio with Studio.

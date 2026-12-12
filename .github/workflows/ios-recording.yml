@@ -67,7 +67,7 @@ jobs:
           chmod +x tools/ios/bundle.sh
           tools/ios/bundle.sh 2>&1 | tee /tmp/ios-build.log
 
-      - name: Verify the recorder compiled in
+      - name: Verify the recorder and live frames compiled in
         run: |
           set -eu
           IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
@@ -79,12 +79,13 @@ jobs:
           APP=/tmp/ipa/Payload/Rustudio.app/Rustudio
           test -f "$APP"
 
-          # The compatibility stub never mentions ScreenCaptureKit, so a dependency
-          # on it proves RecordingBridge.swift compiled with the real recorder.
+          # The compatibility stubs never mention ScreenCaptureKit, so a dependency
+          # on it proves RecordingBridge.swift and LiveFrameBridge.swift compiled
+          # with the real ScreenCaptureKit code.
           echo "--- ScreenCaptureKit dependency ---"
           otool -L "$APP" | grep -i screencapturekit
 
-          # The Swift class and the three C entry points Rust calls.
+          # The Swift classes and the C entry points Rust calls.
           COUNT=$(nm "$APP" | grep -c 'RustudioRecordingBridge' || true)
           echo "RustudioRecordingBridge symbols: $COUNT"
           test "$COUNT" -gt 0
@@ -92,8 +93,17 @@ jobs:
           nm "$APP" | grep -q '_rustudio_ios_recording_stop'
           nm "$APP" | grep -q '_rustudio_ios_recording_status'
 
+          COUNT=$(nm "$APP" | grep -c 'RustudioLiveScreenBridge' || true)
+          echo "RustudioLiveScreenBridge symbols: $COUNT"
+          test "$COUNT" -gt 0
+          nm "$APP" | grep -q '_rustudio_ios_live_start'
+          nm "$APP" | grep -q '_rustudio_ios_live_stop'
+          nm "$APP" | grep -q '_rustudio_ios_live_status'
+          nm "$APP" | grep -q '_rustudio_ios_live_frame'
+
           # The SDK it was built against, and the deployment target it kept.
-          otool -l "$APP" | grep -A6 'LC_BUILD_VERSION' | tee /tmp/build-version.txt
+          # `otool -l` prints the platform by number, so `-v` is what names it.
+          otool -lv "$APP" | grep -A6 'LC_BUILD_VERSION' | tee /tmp/build-version.txt
           grep -q 'platform IOS' /tmp/build-version.txt
           grep -q 'minos 15.0' /tmp/build-version.txt
           grep -qE 'sdk 27\.[0-9]+' /tmp/build-version.txt
@@ -120,6 +130,10 @@ jobs:
             echo "- iOS SDK: \`$(xcrun --sdk iphoneos --show-sdk-version)\`"
             echo "- IPA: \`$(basename "$IPA")\`, $(du -h "$IPA" | cut -f1)"
             echo ""
-            echo "ScreenCaptureKit is linked, so RecordingBridge.swift compiled with"
-            echo "the real recorder rather than the compatibility stub."
+            echo "ScreenCaptureKit is linked, so RecordingBridge.swift and"
+            echo "LiveFrameBridge.swift compiled with the real ScreenCaptureKit"
+            echo "code rather than the compatibility stubs."
+            echo ""
+            echo "On the phone: MCP tool \`screen_capture_start\` asks the person in"
+            echo "Apple's picker, then \`screen_capture\` returns a frame."
           } >> "$GITHUB_STEP_SUMMARY"

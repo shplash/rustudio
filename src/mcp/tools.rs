@@ -91,6 +91,18 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("screenshot", Read, false, false,
         "A PNG of the 3D view once everything in sight has loaded (or after 20 s). Returned as an image; with `path` it is also saved there.",
         r#"{"path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
+    tool!("screen_capture", Read, false, false,
+        "A fresh frame of the live Rustudio screen on the iPhone as a JPEG image (at most 1280 wide), with its size and how long ago it was taken. The frames come from the screen stream screen_capture_start turns on: they show this app's windows and layers (the ribbon, the panels, Output and the 3D view, in Play too), which is the screen iOS lets the app capture. A screen that hasn't changed keeps sending the frame it last showed; its age says how long ago. Nothing comes back while the stream is off, so call screen_capture_start first.",
+        "{}", []),
+    tool!("screen_capture_start", Read, false, false,
+        "Turns on live screen frames: presents Apple's system picker on the iPhone, and the person chooses which window to share (as the gameplay recorder asks). That choice is the permission, so nothing is captured before it. Returns the stream state; once they pick, screen_capture returns frames.",
+        "{}", []),
+    tool!("screen_capture_stop", Read, false, false,
+        "Stops live screen frames and forgets the last frame, so a later screen_capture has nothing until screen_capture_start runs again.",
+        "{}", []),
+    tool!("screen_capture_status", Read, false, false,
+        "The live screen stream without a frame: state (idle, picking, starting, streaming, failed), frames delivered, the latest frame's size and age, and the error when one happened.",
+        "{}", []),
     tool!("list_plugins", Read, false, false,
         "The Studio plugins loaded in this window: id, name, file, whether running, errors.",
         "{}", []),
@@ -233,8 +245,19 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"quiet": {"type": "number", "minimum": 0, "maximum": 60}, "timeout": {"type": "number", "minimum": 1, "maximum": 600}}"#, []),
 ];
 
+/// Tools that need the iOS ScreenCaptureKit bridge (`LiveFrameBridge.swift`):
+/// every other target hides them.
+#[cfg(not(target_os = "ios"))]
+pub(crate) const IOS_SCREEN_TOOLS: &[&str] =
+    &["screen_capture", "screen_capture_start", "screen_capture_stop", "screen_capture_status"];
+
 /// Tools that require native disk/plugin access are hidden on `wasm32`.
 pub fn available_on_target(name: &str) -> bool {
+    // Live screen frames come from the iOS app; no other target has the bridge.
+    #[cfg(not(target_os = "ios"))]
+    if IOS_SCREEN_TOOLS.contains(&name) {
+        return false;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         !matches!(
@@ -301,7 +324,9 @@ mod tests {
     #[test]
     fn every_schema_parses_and_names_are_unique() {
         let list = list();
-        assert_eq!(list.len(), TOOLS.len());
+        // Every tool this target can run is listed: the iOS screen frame tools
+        // are listed only where the ScreenCaptureKit bridge is.
+        assert_eq!(list.len(), TOOLS.iter().filter(|t| available_on_target(t.name)).count());
         let mut names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
@@ -315,5 +340,8 @@ mod tests {
         // Read tools never write; live tools are the live group's.
         assert!(TOOLS.iter().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
+        // Screen frames come from the iOS app's ScreenCaptureKit bridge.
+        #[cfg(not(target_os = "ios"))]
+        assert!(find("screen_capture").is_none());
     }
 }

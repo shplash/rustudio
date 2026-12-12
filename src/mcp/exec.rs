@@ -84,6 +84,13 @@ impl Editor {
                 },
                 Duration::from_secs(40),
             )),
+            #[cfg(target_os = "ios")]
+            "screen_capture" | "screen_capture_start" | "screen_capture_stop" | "screen_capture_status" =>
+                self.mcp_screen_frames(tool),
+            #[cfg(not(target_os = "ios"))]
+            _ if super::tools::IOS_SCREEN_TOOLS.contains(&tool) => Err(
+                "Live screen frames come from the iOS app (ScreenCaptureKit); this window can't capture the screen. Use screenshot for the 3D view.".into(),
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
             "team_create_status" => {
@@ -1999,6 +2006,81 @@ impl Editor {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 *readback = None;
                 Some(ToolResult::error("GPU screenshot readback cancelled"))
+            }
+        }
+    }
+
+    /// `screen_capture*`: a frame of the live Rustudio screen from the iOS
+    /// ScreenCaptureKit bridge (`crates/rustudio-core/src/ios_ffi.rs`). Not an
+    /// `Op`: the bridge already holds the latest frame, so this answers at
+    /// once, and says which state it is in when there is no frame yet.
+    #[cfg(target_os = "ios")]
+    fn mcp_screen_frames(&mut self, tool: &str) -> R<Step> {
+        use rustudio_core::ios_ffi;
+
+        // The bridge's JSON, or a state saying it gave none.
+        let bridge = || {
+            ios_ffi::live_screen_status()
+                .and_then(|raw| serde_json::from_str::<J>(&raw).ok())
+                .filter(|v| v.get("state").is_some())
+                .unwrap_or_else(|| json!({ "state": "unknown" }))
+        };
+        // The bridge's JSON with a line for the person under `note`.
+        let with_note = |mut v: J, text: &str| -> ToolResult {
+            if let Some(map) = v.as_object_mut() {
+                map.insert("note".into(), json!(text));
+            }
+            ToolResult::json(&v)
+        };
+
+        match tool {
+            "screen_capture_start" => match ios_ffi::live_screen_start() {
+                Some(e) => Err(e.message()),
+                None => Ok(with_note(
+                    bridge(),
+                    "Apple's picker is open on the iPhone: choose the window to share, then call screen_capture. Nothing is captured until the person picks.",
+                )
+                .into()),
+            },
+            "screen_capture_stop" => match ios_ffi::live_screen_stop() {
+                Some(e) => Err(e.message()),
+                None => Ok(with_note(bridge(), "Live screen frames are off; the last frame is forgotten.").into()),
+            },
+            "screen_capture_status" => Ok(ToolResult::json(&bridge()).into()),
+            _ => {
+                // The frame itself: the image item, then its size and age.
+                let raw = ios_ffi::live_screen_frame()
+                    .ok_or("The live screen bridge returned nothing; it isn't compiled into this build")?;
+                let v: J = serde_json::from_str(&raw).map_err(|e| format!("Live screen frame: {e}"))?;
+                let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
+                let Some(image) = v.get("image").and_then(|i| i.as_str()) else {
+                    let why = v.get("error").and_then(|e| e.as_str()).map(str::to_string).unwrap_or_else(|| match state {
+                        "idle" => "Live screen frames are off: call screen_capture_start, then choose the window to share in Apple's picker.".into(),
+                        "picking" => "Apple's picker is on the iPhone and the person hasn't chosen a window yet.".into(),
+                        "starting" => "The screen stream is starting; no frame has arrived yet.".into(),
+                        "failed" => "The screen stream failed; screen_capture_status says why.".into(),
+                        "unsupported" => "This build's SDK has no ScreenCaptureKit, so it can't capture the screen.".into(),
+                        _ => "No frame has arrived yet.".into(),
+                    });
+                    return Err(format!("No live screen frame ({state}): {why}"));
+                };
+                let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/jpeg");
+                let width = v.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+                let height = v.get("height").and_then(|h| h.as_u64()).unwrap_or(0);
+                let age = v.get("ageMs").and_then(|a| a.as_u64()).unwrap_or(0);
+                let frames = v.get("frames").and_then(|f| f.as_u64()).unwrap_or(0);
+                let mut note = format!("{width}x{height}, taken {age} ms ago ({frames} frames since the stream started)");
+                if age > 2_000 {
+                    note += "; the screen hasn't changed since, so this is the screen as it is now";
+                }
+                Ok(ToolResult {
+                    content: vec![
+                        json!({ "type": "image", "data": image, "mimeType": mime }),
+                        json!({ "type": "text", "text": note }),
+                    ],
+                    is_error: false,
+                }
+                .into())
             }
         }
     }
