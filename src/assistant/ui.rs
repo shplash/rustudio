@@ -671,6 +671,7 @@ impl Editor {
         let mut switch_to_agent_and_implement = false;
         let mut compact_here_msg_id: Option<String> = None;
         let mut revert_compact_clicked = false;
+        let mut context_popup_act = ContextPopupAction::None;
 
         // When the panel height is very tight (e.g. mobile soft keyboard open in
         // landscape), hide redundant header/plan/footer chrome so the composer
@@ -2155,6 +2156,25 @@ impl Editor {
                                 self.assistant.save_store();
                             }
 
+                            // Context usage is anchored inside the composer, never floating
+                            // over the final message or its Copy / Compact actions.
+                            let ctx_snap = self.assistant_context_snapshot();
+                            let can_revert_compact = self.assistant.active_thread()
+                                .is_some_and(|t| !t.compact_markers.is_empty());
+                            let ring_resp = render_context_ring_btn(ui, &ctx_snap);
+                            egui::Popup::menu(&ring_resp)
+                                .width(248.0)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    const W: f32 = 232.0;
+                                    ui.set_width(W);
+                                    let act = render_context_popup_body(ui, W, &ctx_snap, can_revert_compact);
+                                    if act != ContextPopupAction::None {
+                                        context_popup_act = act;
+                                        ui.close();
+                                    }
+                                });
+
                             // Right: model picker + "Agent ▾" pill + circular Send/Stop button
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 // Send / Stop circle button
@@ -2717,6 +2737,12 @@ impl Editor {
                         });
                     });
                 card_rect = card_resp.response.rect;
+                match context_popup_act {
+                    ContextPopupAction::NewChat => self.assistant.new_thread(),
+                    ContextPopupAction::CompactNow => self.assistant_trigger_manual_compact(None),
+                    ContextPopupAction::RevertCompact => self.assistant_revert_last_compact(),
+                    ContextPopupAction::None => {}
+                }
 
                 // Optional status caption below composer (only for actionable status / BYOK info;
                 // omits the redundant AI disclaimer banner to maximize chat space).
@@ -2737,84 +2763,8 @@ impl Editor {
                 }
             });
 
-        // Floating strip directly above the composer card (selection chip on the left,
-        // context ring on the right). Drawn as a zero-layout-impact overlay so neither
-        // selecting objects nor the context ring ever shifts the composer or transcript.
-        if !compact_ime && card_rect.is_positive() && card_rect.width() >= 60.0 {
-            let strip_h = 26.0;
-            let strip_rect = Rect::from_min_max(
-                Pos2::new(card_rect.min.x, card_rect.min.y - strip_h - 4.0),
-                Pos2::new(card_rect.max.x, card_rect.min.y - 4.0),
-            );
-            let mut strip_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(strip_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            strip_ui.set_clip_rect(ui.clip_rect());
-
-            let ctx_snap = self.assistant_context_snapshot();
-            let can_revert_compact = self
-                .assistant
-                .active_thread()
-                .is_some_and(|t| !t.compact_markers.is_empty());
-            let ring_reserve = 32.0;
-            let max_chip_w = (strip_rect.width() - ring_reserve).max(40.0);
-
-            if let Some(&first_sel) = self.game.doc.selection.first() {
-                let sel_path = tree::path(&self.game.doc, first_sel);
-                let extra = if self.game.doc.selection.len() > 1 {
-                    format!(" +{}", self.game.doc.selection.len() - 1)
-                } else {
-                    String::new()
-                };
-                let max_chars = ((max_chip_w - 30.0) / 6.2).floor().clamp(8.0, 40.0) as usize;
-                let label_text = format!("{}{extra}", truncate_label(&sel_path, max_chars));
-                Frame::new()
-                    .fill(composer_bg())
-                    .corner_radius(CornerRadius::same(7))
-                    .stroke(Stroke::new(1.0, composer_border()))
-                    .inner_margin(Margin::symmetric(7, 3))
-                    .show(&mut strip_ui, |ui| {
-                        ui.set_max_width(max_chip_w);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                            ti::paint(ui.painter(), ir, "cube", theme::select());
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(label_text).size(11.0).color(theme::text()),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
-            }
-
-            let mut popup_act = ContextPopupAction::None;
-            strip_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let ring_resp = render_context_ring_btn(ui, &ctx_snap);
-                egui::Popup::menu(&ring_resp)
-                    .width(248.0)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                        const W: f32 = 232.0;
-                        ui.set_width(W);
-                        let act =
-                            render_context_popup_body(ui, W, &ctx_snap, can_revert_compact);
-                        if act != ContextPopupAction::None {
-                            popup_act = act;
-                            ui.close();
-                        }
-                    });
-            });
-            match popup_act {
-                ContextPopupAction::NewChat => self.assistant.new_thread(),
-                ContextPopupAction::CompactNow => self.assistant_trigger_manual_compact(None),
-                ContextPopupAction::RevertCompact => self.assistant_revert_last_compact(),
-                ContextPopupAction::None => {}
-            }
-        }
+        // Context controls now live in the composer action bar. Keeping them out of
+        // the transcript's floating overlay prevents them covering message actions.
     }
 }
 
@@ -2861,7 +2811,14 @@ fn render_plan_card(
                             "chevron-right"
                         };
                         let title = if total > 0 {
-                            format!("{}  ({done_cnt}/{total})", plan.title)
+                            let progress = format!("{done_cnt}/{total}");
+                            if plan.finalized {
+                                format!("{}  · Complete ({progress})", plan.title)
+                            } else {
+                                format!("{}  · {progress}", plan.title)
+                            }
+                        } else if plan.finalized {
+                            format!("{}  · Complete", plan.title)
                         } else {
                             plan.title.clone()
                         };
@@ -3232,8 +3189,27 @@ fn render_activity_group(
     let summary = {
         let mut parts: Vec<String> = Vec::new();
         if tool_count > 0 {
+            let mut completed_tools = 0usize;
+            let mut running_tools = 0usize;
+            let mut failed_tools = 0usize;
+            for step in steps {
+                if let ActivityStep::Tool { msg_idx, tool_idx } = *step {
+                    match messages[msg_idx].tool_calls[tool_idx].status {
+                        ToolCallStatus::Done => completed_tools += 1,
+                        ToolCallStatus::Running | ToolCallStatus::AwaitingApproval => running_tools += 1,
+                        ToolCallStatus::Error | ToolCallStatus::Denied => failed_tools += 1,
+                    }
+                }
+            }
+            let status = if failed_tools > 0 {
+                format!(" · {failed_tools} failed")
+            } else if running_tools > 0 {
+                format!(" · {running_tools} active")
+            } else {
+                String::new()
+            };
             parts.push(format!(
-                "{tool_count} tool {}",
+                "{tool_count} tool {} · {completed_tools} complete{status}",
                 if tool_count == 1 { "call" } else { "calls" }
             ));
         }
