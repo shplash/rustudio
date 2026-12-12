@@ -61,7 +61,7 @@ unsafe extern "C" {
     fn rustudio_ios_recording_status() -> *mut c_char;
 
     /// Enables/disables the opt-in Core Location MCP keep-alive (1/0).
-    fn rustudio_ios_mcp_background_keepalive_set_enabled(enabled: i32);
+    fn rustudio_ios_mcp_background_keepalive_set_enabled(enabled: i32, client_active: i32);
 
     fn rustudio_ios_fallback_fonts() -> *mut c_char;
     fn rustudio_ios_is_ipad() -> bool;
@@ -255,14 +255,19 @@ pub fn recording_status() -> Option<String> {
 
 /// Optional iOS Core Location keep-alive; disabled by default. Coalesce
 /// repeated bridge calls from the MCP frame loop.
-static MCP_BACKGROUND_KEEPALIVE_ENABLED: AtomicI8 = AtomicI8::new(0);
+static MCP_BACKGROUND_KEEPALIVE_STATE: AtomicI8 = AtomicI8::new(-1);
 
-pub fn set_mcp_background_keepalive(enabled: bool) {
-    let value = if enabled { 1 } else { 0 };
-    if MCP_BACKGROUND_KEEPALIVE_ENABLED.swap(value, Ordering::Relaxed) == value {
+pub fn set_mcp_background_keepalive(enabled: bool, client_active: bool) {
+    let value = (if enabled { 1 } else { 0 }) | (if client_active { 2 } else { 0 });
+    if MCP_BACKGROUND_KEEPALIVE_STATE.swap(value, Ordering::Relaxed) == value {
         return;
     }
-    unsafe { rustudio_ios_mcp_background_keepalive_set_enabled(value as i32) };
+    unsafe {
+        rustudio_ios_mcp_background_keepalive_set_enabled(
+            if enabled { 1 } else { 0 },
+            if client_active { 1 } else { 0 },
+        )
+    };
 }
 
 pub fn fallback_font_files() -> Vec<String> {
