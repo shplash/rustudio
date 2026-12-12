@@ -3,36 +3,39 @@
 //  Frames of the live Rustudio screen for Rustudio's MCP tools (iOS 27 and later).
 //
 //  Flow, as Apple's "Capturing screen content on iOS" sample does it:
-//    SCContentSharingPicker.shared.presentForCurrentApplication()
-//    -> the observer receives an SCContentFilter for this app
+//    SCContentSharingPicker.shared.presentForCurrentApplication() (scope app)
+//    or .present() (scope display)
+//    -> the observer receives an SCContentFilter
 //    -> SCStream + addStreamOutput(self, type: .screen, sampleHandlerQueue:)
 //    -> the latest complete CMSampleBuffer -> a JPEG
 //
 //  API names checked against Apple's ScreenCaptureKit documentation (2026):
 //  `SCContentSharingPicker` (iOS 27.0+), `presentForCurrentApplication()`,
-//  `SCStreamOutput` (iOS 27.0+), `SCStreamOutputType.screen` (iOS 27.0+),
-//  `SCStreamFrameInfo.status` and `SCFrameStatus` (iOS 27.0+), and
-//  `SCStream.addStreamOutput(_:type:sampleHandlerQueue:)` (iOS 27.0+).
-//  `SCScreenshotManager` is listed for macOS 14.0 and Mac Catalyst 18.2 and not
-//  for iOS, so a frame comes from a running stream, not a one-shot call.
-//  `SCStreamConfiguration.capturesAudio`, `width` and `height` are iOS 27.0+,
-//  but `minimumFrameInterval` and `captureResolution` are macOS and Mac
-//  Catalyst only (the first build of this file failed on the former), so the
-//  rate and size stay the system's defaults.
+//  `present()`, `SCStreamOutput` (iOS 27.0+), `SCStreamOutputType.screen`
+//  (iOS 27.0+), `SCStreamFrameInfo.status` and `SCFrameStatus` (iOS 27.0+),
+//  and `SCStream.addStreamOutput(_:type:sampleHandlerQueue:)` (iOS 27.0+).
+//  `SCScreenshotManager` is macOS and Mac Catalyst only, so a frame comes from
+//  a running stream. `minimumFrameInterval` and `captureResolution` are macOS
+//  and Mac Catalyst only too, so the rate and size stay the system's defaults.
 //
-//  The picker is the in-app one, as RecordingBridge.swift uses: iOS limits it
-//  to windows and layers this app owns, so a frame shows the live Rustudio
-//  screen (the ribbon, the panels, Output and the 3D view, in Play too).
-//  Showing other apps would take the full-display picker (`present()`), the
-//  `screen-capture` background mode and, for persistent access, Apple's
-//  com.apple.developer.persistent-content-capture entitlement; Rustudio claims
-//  none of them. Nothing here sees another app's screen.
+//  One capture session, one Apple picker. The `SCContentFilter` the picker
+//  returns is kept for the session: the stream is rebuilt from it after a
+//  background or a failure without showing the picker again (the sample rebuilds
+//  streams from one filter the same way). Only `stop` ends the session and
+//  forgets the filter, so the next `start` presents the picker again. See
+//  docs/LIVE-SCREEN.md, "The capture session".
+//
+//  Scope: `app` (default) is the in-app picker, which iOS limits to windows
+//  and layers this app owns; `display` is the full-display picker, with the
+//  wider privacy meaning (the whole iPhone screen, Minis included) and the
+//  `screen-capture` background mode that Info.plist declares. A running
+//  session keeps its scope; changing it takes a `stop` first, so capture is
+//  never silently widened.
 //
 //  The deployment target is iOS 15, so every use is gated on iOS 27.
-//  Nothing is invented: until the stream delivers a complete frame there is no
-//  image, and `frameJSON` says which state the stream is in instead.
-//  ScreenCaptureKit sends a frame when the screen changes, so a still screen
-//  keeps the frame it last showed; `ageMs` says how long ago that was.
+//  Nothing is invented: a frame is only served while the stream is streaming,
+//  and `ageMs` says how long ago it arrived. ScreenCaptureKit sends a frame
+//  when the screen changes, so a still screen keeps the frame it last showed.
 //
 //  Not run on a device yet: see docs/LIVE-SCREEN.md.
 //
@@ -41,9 +44,11 @@ import Foundation
 
 let kLiveScreenOK: Int32 = 0
 let kLiveScreenUnsupported: Int32 = 1 // iOS below 27, or no ScreenCaptureKit in the SDK
-let kLiveScreenBusy: Int32 = 2 // picking, starting or streaming
+let kLiveScreenBusy: Int32 = 2 // picking, starting, streaming or suspended
 let kLiveScreenNotStreaming: Int32 = 4 // stop with nothing running
 let kLiveScreenUnavailable: Int32 = 5 // screen capture not allowed on this device
+let kLiveScreenBadScope: Int32 = 6 // not "app" or "display"
+let kLiveScreenScopeMismatch: Int32 = 7 // running with the other scope; stop first
 
 // ScreenCaptureKit first ships on iOS 27, and Xcode 26.6's iPhoneOS 26.5 SDK has
 // no such module, so the stream is compiled only where the SDK provides it.
@@ -56,11 +61,17 @@ import ScreenCaptureKit
 import UIKit
 
 @available(iOS 27.0, *)
+enum RustudioCaptureScope: String {
+    case app
+    case display
+}
+
+@available(iOS 27.0, *)
 final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate {
     static let shared = RustudioLiveScreenBridge()
 
     enum State: String {
-        case idle, picking, starting, streaming, failed
+        case idle, picking, starting, streaming, suspended, failed
     }
 
     // At most 1280 wide, the cap shot_result applies, so a frame reads without
@@ -76,23 +87,36 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
     private let ciContext = CIContext()
 
     private var state: State = .idle
+    /// The capture session's selection, kept until `stop` (one picker per session).
+    private var filter: SCContentFilter?
+    private var scope: RustudioCaptureScope = .app
     private var stream: SCStream?
+    /// When the stream last started (a rebuilt stream in the same session counts).
+    private var streamStartedAt: Date?
+    /// 1 for each selection: the session the frames belong to.
+    private var session: UInt64 = 0
+    /// How many times Apple's picker was presented: the interruptions.
+    private var pickerPresentations: UInt64 = 0
+    private var lastPickerReason: String?
+    private var background = false
     // The last complete frame, kept as its sample buffer: nothing is encoded
-    // until a tool asks for it, so no JPEG per frame is made. ScreenCaptureKit
-    // sends a frame when the screen changes, and a still screen keeps this one.
+    // until a tool asks for it, so no JPEG per frame is made.
     private var latestBuffer: CMSampleBuffer?
     private var latestSize: (width: Int, height: Int)?
     private var latestAt: Date?
     private var frames: UInt64 = 0
     private var lastError: String?
+    private var lastTransition: String?
+    private var lastTransitionAt: Date?
     // Main thread only; held so the picker's weak observer list keeps it alive.
     private var pickerObserver: RustudioLiveScreenPickerObserver?
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     private override init() {
         super.init()
+        let center = NotificationCenter.default
         lifecycleObservers.append(
-            NotificationCenter.default.addObserver(
+            center.addObserver(
                 forName: UIApplication.didEnterBackgroundNotification,
                 object: nil,
                 queue: .main
@@ -100,49 +124,77 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
                 self?.appDidEnterBackground()
             }
         )
+        lifecycleObservers.append(
+            center.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.appWillEnterForeground()
+            }
+        )
     }
 
     // MARK: - Entry points (called from the C entry points below)
 
-    func start() -> Int32 {
+    /// `scope`: "app" (the default) or "display". One picker per session.
+    func start(scope requested: String) -> Int32 {
         queue.sync { () -> Int32 in
+            guard let requested = RustudioCaptureScope(rawValue: requested) else {
+                lastError = "Unknown capture scope \"\(requested)\" (use \"app\" or \"display\")"
+                log("start: bad scope \"\(requested)\"")
+                return kLiveScreenBadScope
+            }
+            if state != .idle && requested != scope {
+                lastError =
+                    "Capture is already on with scope \"\(scope.rawValue)\"; stop it before switching to \"\(requested.rawValue)\""
+                log("start: scope mismatch requested=\(requested.rawValue) current=\(scope.rawValue)")
+                return kLiveScreenScopeMismatch
+            }
             switch state {
+            case .picking, .starting, .streaming:
+                // Idempotent: the picker is up, the stream is starting, or it
+                // is running. Never a second picker.
+                log("start: already \(state.rawValue), no picker")
+                return kLiveScreenOK
+            case .suspended:
+                // The selection is kept: rebuild the stream with no picker.
+                if background {
+                    log("start: suspended in the background, waiting for Rustudio")
+                    return kLiveScreenOK
+                }
+                guard let filter else {
+                    log("start: suspended without a filter, presenting the picker")
+                    return presentPicker(scope: requested, reason: "suspended without a selection")
+                }
+                beginCapture(filter, scope: requested, reason: "foreground with the kept selection")
+                return kLiveScreenOK
             case .idle, .failed:
-                break
-            default:
-                return kLiveScreenBusy
+                if let filter {
+                    beginCapture(filter, scope: scope, reason: "retry with the kept selection")
+                    return kLiveScreenOK
+                }
+                return presentPicker(scope: requested, reason: "no selection for this session")
             }
-            guard SCContentSharingPicker.shared.isAvailable else {
-                lastError = "Screen capture is not allowed on this device"
-                return kLiveScreenUnavailable
-            }
-            lastError = nil
-            state = .picking
-            DispatchQueue.main.async { [weak self] in self?.presentPicker() }
-            return kLiveScreenOK
         }
     }
 
+    /// Ends the session: stops the stream and forgets the selection, so the
+    /// next start presents Apple's picker again.
     func stop() -> Int32 {
         queue.sync { () -> Int32 in
-            switch state {
-            case .picking:
-                state = .idle
-                clearFrame()
-                setPickerInactive()
-                return kLiveScreenOK
-            case .starting, .streaming:
-                state = .idle
-                clearFrame()
-                setPickerInactive()
-                if let running = stream {
-                    stream = nil
-                    running.stopCapture { _ in }
-                }
-                return kLiveScreenOK
-            default:
-                return kLiveScreenNotStreaming
-            }
+            guard state != .idle else { return kLiveScreenNotStreaming }
+            let running = stream
+            stream = nil
+            streamStartedAt = nil
+            filter = nil
+            clearFrame()
+            state = .idle
+            lastError = nil
+            setPickerInactive()
+            running?.stopCapture { _ in }
+            log("stop: session ended, selection forgotten")
+            return kLiveScreenOK
         }
     }
 
@@ -150,12 +202,11 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
         queue.sync { () -> String in statusLocked() }
     }
 
-    /// The latest frame as a JPEG, or the status alone when no frame has
-    /// arrived. Nothing is cached from an earlier run: the stream drops its
-    /// frame when it stops. The JPEG is made here, when asked, rather than for
-    /// every frame the stream delivers.
+    /// The latest frame as a JPEG, only while the stream is streaming; the
+    /// status alone otherwise (suspended, stopped, failed: no stale frame).
     func frameJSON() -> String {
         queue.sync { () -> String in
+            guard state == .streaming else { return statusLocked() }
             guard let buffer = latestBuffer, let at = latestAt else {
                 return statusLocked()
             }
@@ -177,7 +228,23 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
 
     // MARK: - Picker (main thread entry, queue callbacks)
 
-    private func presentPicker() {
+    private func presentPicker(scope requested: RustudioCaptureScope, reason: String) -> Int32 {
+        guard SCContentSharingPicker.shared.isAvailable else {
+            lastError = "Screen capture is not allowed on this device"
+            log("picker: not available")
+            return kLiveScreenUnavailable
+        }
+        scope = requested
+        lastError = nil
+        state = .picking
+        pickerPresentations += 1
+        lastPickerReason = reason
+        log("picker: presenting for scope=\(requested.rawValue) reason=\(reason)")
+        DispatchQueue.main.async { [weak self] in self?.presentPickerOnMain(reason: reason) }
+        return kLiveScreenOK
+    }
+
+    private func presentPickerOnMain(reason: String) {
         // UIKit shows the picker only from the foreground app; saying so beats
         // waiting in "picking" for a picker that never appears.
         guard UIApplication.shared.applicationState == .active else {
@@ -194,11 +261,17 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
             picker.add(observer)
         }
         picker.isActive = true
-        picker.presentForCurrentApplication()
+        switch scope {
+        case .app:
+            picker.presentForCurrentApplication()
+        case .display:
+            picker.present()
+        }
+        log("picker: on screen for scope=\(scope.rawValue) reason=\(reason)")
     }
 
     fileprivate func pickerDidChoose(_ filter: SCContentFilter) {
-        queue.async { self.beginCapture(filter) }
+        queue.async { self.beginCapture(filter, scope: self.scope, reason: "the person's pick") }
     }
 
     fileprivate func pickerCancelled() {
@@ -207,6 +280,7 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
             self.lastError = "The screen picker was dismissed"
             self.state = .idle
             self.setPickerInactive()
+            self.log("picker: dismissed")
         }
     }
 
@@ -216,9 +290,22 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
 
     // MARK: - Stream (queue only)
 
-    private func beginCapture(_ filter: SCContentFilter) {
-        guard state == .picking else { return }
+    private func beginCapture(_ filter: SCContentFilter, scope requested: RustudioCaptureScope, reason: String) {
+        guard state == .picking || state == .suspended || state == .failed else {
+            log("stream: begin ignored in \(state.rawValue)")
+            return
+        }
+        let newSession = state != .suspended && state != .failed
+        self.filter = filter
+        scope = requested
         state = .starting
+        if newSession {
+            session += 1
+            frames = 0
+        }
+        lastError = nil
+        streamStartedAt = Date()
+        log("stream: starting session=\(session) scope=\(requested.rawValue) reason=\(reason)")
         let config = SCStreamConfiguration()
         config.capturesAudio = false // frames only: no microphone, no app audio
         // `minimumFrameInterval` and `captureResolution` are macOS and Mac
@@ -274,10 +361,20 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         queue.async {
+            guard self.stream === stream else { return }
             // A stop we asked for cleared the stream first; only a running one
-            // fails here.
+            // fails here. In the background the selection is kept, so the next
+            // start (or the foreground) rebuilds the stream without a picker.
             if self.state == .starting || self.state == .streaming {
-                self.fail(error, stage: "stream")
+                self.stream = nil
+                self.clearFrame()
+                if self.background {
+                    self.state = .suspended
+                    self.lastError = "The screen stream stopped in the background: \(error.localizedDescription)"
+                    self.log("stream: stopped in the background, selection kept")
+                } else {
+                    self.fail(error, stage: "stream")
+                }
             }
         }
     }
@@ -306,23 +403,55 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
 
     // MARK: - Lifecycle
 
+    /// Apple's iOS sample: `screen-capture` is what keeps a full-display stream
+    /// running while the app isn't frontmost. An in-app stream has nothing to
+    /// show then (Rustudio's own window is not on screen), so it is stopped and
+    /// the selection kept.
     private func appDidEnterBackground() {
         queue.async {
+            self.background = true
             switch self.state {
             case .picking:
                 self.lastError = "Rustudio went to the background before a window was chosen"
-            case .starting, .streaming:
-                self.lastError = "Rustudio went to the background, so live frames stopped"
-            default:
-                // Nothing was being captured: nothing to stop.
-                return
+                self.state = .idle
+                self.setPickerInactive()
+                self.log("background: while picking, picker dismissed")
+            case .streaming, .starting:
+                if self.scope == .display {
+                    // Keep the stream: the `screen-capture` background mode is
+                    // what lets a full-display capture survive backgrounding.
+                    self.clearFrame()
+                    self.log("background: display scope keeps the stream")
+                } else {
+                    let running = self.stream
+                    self.stream = nil
+                    self.state = .suspended
+                    self.clearFrame()
+                    running?.stopCapture { _ in }
+                    self.log("background: app scope stopped, selection kept")
+                }
+            case .suspended, .idle, .failed:
+                self.log("background: nothing running (\(self.state.rawValue))")
             }
-            let running = self.stream
-            self.state = .idle
-            self.stream = nil
-            self.clearFrame()
-            running?.stopCapture { _ in }
-            self.setPickerInactive()
+        }
+    }
+
+    private func appWillEnterForeground() {
+        queue.async {
+            self.background = false
+            switch self.state {
+            case .suspended:
+                guard let filter = self.filter else {
+                    self.state = .idle
+                    self.log("foreground: no selection, idle")
+                    return
+                }
+                self.beginCapture(filter, scope: self.scope, reason: "the app came back to the front")
+            case .streaming, .starting, .picking:
+                self.log("foreground: still \(self.state.rawValue), no picker")
+            case .idle, .failed:
+                self.log("foreground: \(self.state.rawValue), no picker")
+            }
         }
     }
 
@@ -334,7 +463,23 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
 
     /// The stream's state as JSON: no image, so asking for it is cheap.
     private func statusObject() -> [String: Any] {
-        var info: [String: Any] = ["state": state.rawValue, "frames": NSNumber(value: frames)]
+        var info: [String: Any] = [
+            "state": state.rawValue,
+            "frames": NSNumber(value: frames),
+            "session": NSNumber(value: session),
+            "scope": scope.rawValue,
+            "background": background,
+            "filterKept": filter != nil,
+            "pickerPresentations": NSNumber(value: pickerPresentations),
+        ]
+        if let reason = lastPickerReason { info["lastPickerReason"] = reason }
+        if let transition = lastTransition { info["transition"] = transition }
+        if let at = lastTransitionAt {
+            info["transitionAgeMs"] = Int(Date().timeIntervalSince(at) * 1000)
+        }
+        if let started = streamStartedAt {
+            info["streamAgeMs"] = Int(Date().timeIntervalSince(started) * 1000)
+        }
         if let size = latestSize {
             info["width"] = size.width
             info["height"] = size.height
@@ -361,6 +506,22 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
         latestAt = nil
     }
 
+    /// Every transition, and why the picker was presented: `screen_capture_status`
+    /// reports the last one, and NSLog keeps the sequence for diagnosis.
+    private func log(_ text: String) {
+        lastTransition = text
+        lastTransitionAt = Date()
+        NSLog(
+            "[RustudioLiveScreen] session=%llu state=%@ scope=%@ background=%@ pickers=%llu %@",
+            session,
+            state.rawValue,
+            scope.rawValue,
+            background ? "yes" : "no",
+            pickerPresentations,
+            text
+        )
+    }
+
     private func fail(_ error: Error, stage: String) {
         let ns = error as NSError
         fail(
@@ -369,14 +530,18 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
         )
     }
 
+    /// A failure keeps the selection: the next start retries with it instead of
+    /// asking the person again ('failed' is not a new session).
     private func fail(message: String) {
         let running = stream
         stream = nil
+        streamStartedAt = nil
         clearFrame()
         lastError = message
         state = .failed
         running?.stopCapture { _ in }
         setPickerInactive()
+        log("failed: \(message)")
     }
 
     private func setPickerInactive() {
@@ -416,9 +581,10 @@ final class RustudioLiveScreenPickerObserver: NSObject, SCContentSharingPickerOb
 // MARK: - C entry points (declared for Rust in crates/rustudio-core/src/ios_ffi.rs)
 
 @_cdecl("rustudio_ios_live_start")
-public func rustudio_ios_live_start() -> Int32 {
+public func rustudio_ios_live_start(_ scope: UnsafePointer<CChar>?) -> Int32 {
     guard #available(iOS 27.0, *) else { return kLiveScreenUnsupported }
-    return RustudioLiveScreenBridge.shared.start()
+    let requested = scope.map { String(cString: $0) } ?? "app"
+    return RustudioLiveScreenBridge.shared.start(scope: requested.isEmpty ? "app" : requested)
 }
 
 @_cdecl("rustudio_ios_live_stop")
@@ -448,7 +614,7 @@ public func rustudio_ios_live_frame() -> UnsafeMutablePointer<CChar>? {
 // stream cannot be compiled in. These still link, and report "unsupported".
 
 @_cdecl("rustudio_ios_live_start")
-public func rustudio_ios_live_start() -> Int32 {
+public func rustudio_ios_live_start(_ scope: UnsafePointer<CChar>?) -> Int32 {
     kLiveScreenUnsupported
 }
 

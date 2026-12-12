@@ -5719,6 +5719,18 @@ impl RustudioApp {
         Some(self.last_mcp_bg_tick + next_interval)
     }
 
+    /// The MCP server on iOS while the app is suspended (no window surface):
+    /// only calls that touch the document, Output, Team Create and MCP state,
+    /// never a redraw, a GPU readback or a window. Needs a supported
+    /// background mode to keep the process running (see docs/MCP-BACKGROUND.md).
+    #[cfg(target_os = "ios")]
+    pub fn tick_mcp_suspended(&mut self, now: Instant) -> Option<Instant> {
+        if !self.ed.app_suspended || !self.ed.mcp.is_background_active() {
+            return None;
+        }
+        self.tick_mcp_between_frames(now)
+    }
+
     /// What keeps running in a hidden window (Performance > Hidden window).
     /// Fixed-step and harness runs stay frame-driven, so they replay the same.
     fn hidden_interval(&self) -> Option<std::time::Duration> {

@@ -59,15 +59,20 @@ unsafe extern "C" {
     /// app's Documents/Recordings folder), `bytes`, `error`, `stopReason`.
     fn rustudio_ios_recording_status() -> *mut c_char;
 
-    /// ScreenCaptureKit live screen frames (`LiveFrameBridge.swift`): 0 started,
-    /// 1 iOS below 27 (or an SDK without ScreenCaptureKit), 2 already picking,
-    /// starting or streaming, 4 stop with nothing running, 5 screen capture not
-    /// allowed on this device.
-    fn rustudio_ios_live_start() -> i32;
+    /// ScreenCaptureKit live screen frames (`LiveFrameBridge.swift`): 0 started
+    /// (or already running: one picker per session), 1 iOS below 27 (or an SDK
+    /// without ScreenCaptureKit), 2 already picking, starting, streaming or
+    /// suspended, 4 stop with nothing running, 5 screen capture not allowed on
+    /// this device, 6 an unknown scope, 7 already running with the other scope.
+    /// `scope` is "app" (this app's windows and layers) or "display" (the whole
+    /// display: the full-display picker).
+    fn rustudio_ios_live_start(scope: *const c_char) -> i32;
     fn rustudio_ios_live_stop() -> i32;
     /// The stream state as JSON: `state` (idle / picking / starting /
-    /// streaming / failed), `frames`, and when frames have arrived `width`,
-    /// `height` and `ageMs`, else `error`.
+    /// streaming / suspended / failed), `frames`, `session`, `scope`,
+    /// `background`, `filterKept`, `pickerPresentations`, the last picker
+    /// reason and transition, and when frames have arrived `width`, `height`
+    /// and `ageMs`, else `error`.
     fn rustudio_ios_live_status() -> *mut c_char;
     /// The latest frame as JSON: the status above plus `image` (the frame as
     /// base64 JPEG), `mimeType` and `bytes`; without a frame, the status alone.
@@ -268,12 +273,16 @@ pub fn recording_status() -> Option<String> {
 pub enum LiveScreenError {
     /// iOS below 27, or an SDK without ScreenCaptureKit.
     Unsupported,
-    /// The picker is up, or the stream is starting or streaming.
+    /// The picker is up, or the stream is starting, streaming or suspended.
     Busy,
     /// Stop with no picker and no stream.
     NotStreaming,
     /// Screen capture is not allowed on this device.
     Unavailable,
+    /// Not "app" or "display".
+    BadScope,
+    /// Already running with the other scope: stop before switching.
+    ScopeMismatch,
     Other(i32),
 }
 
@@ -286,6 +295,8 @@ impl LiveScreenError {
             2 => LiveScreenError::Busy,
             4 => LiveScreenError::NotStreaming,
             5 => LiveScreenError::Unavailable,
+            6 => LiveScreenError::BadScope,
+            7 => LiveScreenError::ScopeMismatch,
             other => LiveScreenError::Other(other),
         })
     }
@@ -305,15 +316,23 @@ impl LiveScreenError {
             LiveScreenError::Unavailable => {
                 "Screen capture is not allowed for Rustudio on this device".into()
             }
+            LiveScreenError::BadScope => {
+                "Unknown capture scope: use \"app\" or \"display\"".into()
+            }
+            LiveScreenError::ScopeMismatch => {
+                "Capture is already running with the other scope; stop it before switching scope".into()
+            }
             LiveScreenError::Other(code) => format!("Live screen frames failed ({code})"),
         }
     }
 }
 
-/// Asks the person, in Apple's system picker, which window to share, then
-/// starts sending frames.
-pub fn live_screen_start() -> Option<LiveScreenError> {
-    LiveScreenError::from_code(unsafe { rustudio_ios_live_start() })
+/// Asks the person, in Apple's picker for `scope`, which screen to share, then
+/// starts sending frames. Once a session has a selection, calling this again
+/// keeps it: no second picker, and the stream is rebuilt from the kept filter.
+pub fn live_screen_start(scope: &str) -> Option<LiveScreenError> {
+    let scope = to_cstring(scope);
+    LiveScreenError::from_code(unsafe { rustudio_ios_live_start(scope.as_ptr()) })
 }
 
 /// Stops the frames and forgets the last one.
@@ -479,6 +498,14 @@ mod live_screen_tests {
             LiveScreenError::from_code(5),
             Some(LiveScreenError::Unavailable)
         );
+        assert_eq!(
+            LiveScreenError::from_code(6),
+            Some(LiveScreenError::BadScope)
+        );
+        assert_eq!(
+            LiveScreenError::from_code(7),
+            Some(LiveScreenError::ScopeMismatch)
+        );
         assert_eq!(LiveScreenError::from_code(3), Some(LiveScreenError::Other(3)));
         // A code the bridge doesn't define is still reported, not dropped.
         assert_eq!(
@@ -496,6 +523,8 @@ mod live_screen_tests {
             LiveScreenError::Busy,
             LiveScreenError::NotStreaming,
             LiveScreenError::Unavailable,
+            LiveScreenError::BadScope,
+            LiveScreenError::ScopeMismatch,
             LiveScreenError::Other(-5803),
         ] {
             let message = error.message();
@@ -506,6 +535,8 @@ mod live_screen_tests {
         assert!(LiveScreenError::NotStreaming
             .message()
             .contains("screen_capture_start"));
+        assert!(LiveScreenError::BadScope.message().contains("app"));
+        assert!(LiveScreenError::ScopeMismatch.message().contains("stop"));
         assert!(LiveScreenError::Other(-5803).message().contains("-5803"));
     }
 }

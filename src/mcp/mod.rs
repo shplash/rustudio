@@ -22,6 +22,12 @@
 //! loop while the window is hidden and gets no frames): most answer at once,
 //! the rest (yielding Luau, Play, screenshots, loads, waits) are polled each
 //! tick until done.
+//!
+//! On iOS a suspended app has no window at all: `Editor::mcp_suspend` fails
+//! the calls in flight, and only the tools that need no more than the
+//! document, the Output and MCP state answer then (`tools::background_safe`).
+//! Everything that reads the 3D view, the GPU or Play says so instead of
+//! waiting for a frame that never comes (docs/MCP-BACKGROUND.md).
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
@@ -866,6 +872,30 @@ impl crate::app::Editor {
         }
     }
 
+    /// Fails the calls in flight when iOS suspends the app: a suspended
+    /// process cannot finish a screenshot, a Play step or a write, and a
+    /// confirmation nobody can see must not run later as if the person had
+    /// answered it. Each gets an error saying so, so its client asks again
+    /// instead of waiting for a deadline that may be an hour away
+    /// (docs/MCP-BACKGROUND.md).
+    #[cfg(target_os = "ios")]
+    pub fn mcp_suspend(&mut self) {
+        let pending = std::mem::take(&mut self.mcp.pending);
+        for p in pending {
+            let r = ToolResult::error(
+                "Rustudio went to the background (iOS suspended it) before this call finished, so it did not complete. Bring Rustudio back and call again.",
+            );
+            self.mcp_finish(p.reply, p.act, r);
+        }
+        let confirm = std::mem::take(&mut self.mcp.confirm);
+        for (job, act, _) in confirm {
+            let r = ToolResult::error(
+                "Rustudio went to the background (iOS suspended it) before the person answered, so this call did not run. Ask again while Rustudio is on screen.",
+            );
+            self.mcp_finish(job.reply, act, r);
+        }
+    }
+
     fn mcp_is_live(&self) -> bool {
         self.live_team_create_ids().is_some() || self.mcp_live_activity().is_some_and(|l| l.joined)
     }
@@ -873,6 +903,16 @@ impl crate::app::Editor {
     /// Whether a call may run: Err(why not), Ok(needs the person's OK).
     fn mcp_gate(&self, job: &Job) -> Result<bool, String> {
         let def = tools::find(&job.tool).ok_or_else(|| format!("Unknown tool {}", job.tool))?;
+        // A suspended iOS app has no window: only the tools that need no more
+        // than the document, Output and MCP state run then, and the rest says
+        // why rather than waiting for a frame that never comes.
+        #[cfg(target_os = "ios")]
+        if self.app_suspended && !tools::background_safe(def.name) {
+            return Err(format!(
+                "Rustudio is off screen (iOS suspended it), and \"{}\" needs the editor window. Bring Rustudio back and call again; docs/MCP-BACKGROUND.md lists the tools that answer while it is away.",
+                def.name
+            ));
+        }
         let s = &self.mcp.settings;
         let off = |g: Group| format!("The \"{}\" tool group is off in this rustudio window (top bar > MCP > Allowed tools).", g.label());
         if !s.groups.allows(def.group) {

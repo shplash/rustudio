@@ -349,7 +349,7 @@ fn call_editor(tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, tool: &str, args: 
         return ToolResult::error("rustudio's MCP server stopped");
     }
     if let Some(ctx) = shared.lock().unwrap().ctx.clone() {
-        ctx.request_repaint();
+        crate::native_loop::wake(&ctx);
     }
     rx.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|_| ToolResult::error("rustudio didn't answer the call (the window closed, or its frame loop is stuck)"))
 }

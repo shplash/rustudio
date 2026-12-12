@@ -86,7 +86,7 @@ impl Editor {
             )),
             #[cfg(target_os = "ios")]
             "screen_capture" | "screen_capture_start" | "screen_capture_stop" | "screen_capture_status" =>
-                self.mcp_screen_frames(tool),
+                self.mcp_screen_frames(tool, a),
             #[cfg(not(target_os = "ios"))]
             _ if super::tools::IOS_SCREEN_TOOLS.contains(&tool) => Err(
                 "Live screen frames come from the iOS app (ScreenCaptureKit); this window can't capture the screen. Use screenshot for the 3D view.".into(),
@@ -2015,7 +2015,7 @@ impl Editor {
     /// `Op`: the bridge already holds the latest frame, so this answers at
     /// once, and says which state it is in when there is no frame yet.
     #[cfg(target_os = "ios")]
-    fn mcp_screen_frames(&mut self, tool: &str) -> R<Step> {
+    fn mcp_screen_frames(&mut self, tool: &str, a: &J) -> R<Step> {
         use rustudio_core::ios_ffi;
 
         // The bridge's JSON, or a state saying it gave none.
@@ -2034,17 +2034,33 @@ impl Editor {
         };
 
         match tool {
-            "screen_capture_start" => match ios_ffi::live_screen_start() {
-                Some(e) => Err(e.message()),
-                None => Ok(with_note(
-                    bridge(),
-                    "Apple's picker is open on the iPhone: choose the window to share, then call screen_capture. Nothing is captured until the person picks.",
-                )
-                .into()),
-            },
+            "screen_capture_start" => {
+                // App is the default: display is the wider, deliberate choice.
+                let scope = s(a, "scope").unwrap_or("app");
+                match ios_ffi::live_screen_start(scope) {
+                    Some(e) => Err(e.message()),
+                    None => {
+                        let v = bridge();
+                        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
+                        let note = match state {
+                            "picking" => format!(
+                                "Apple's picker is open on the iPhone for scope {scope}: the person chooses the screen, then screen_capture returns frames. Nothing is captured until they pick."
+                            ),
+                            "starting" | "streaming" => format!(
+                                "Capture is already on for this session (scope {scope}): no picker was shown, and screen_capture returns frames."
+                            ),
+                            "suspended" => format!(
+                                "Capture is paused in the background (scope {scope}); the selection is kept, so no picker appears when Rustudio comes back and screen_capture returns frames again."
+                            ),
+                            _ => format!("Capture is starting for scope {scope}; screen_capture_status says how it is going."),
+                        };
+                        Ok(with_note(v, &note).into())
+                    }
+                }
+            }
             "screen_capture_stop" => match ios_ffi::live_screen_stop() {
                 Some(e) => Err(e.message()),
-                None => Ok(with_note(bridge(), "Live screen frames are off; the last frame is forgotten.").into()),
+                None => Ok(with_note(bridge(), "The capture session ended: the stream stopped and the selection is forgotten, so the next screen_capture_start shows Apple's picker again.").into()),
             },
             "screen_capture_status" => Ok(ToolResult::json(&bridge()).into()),
             _ => {
@@ -2055,10 +2071,12 @@ impl Editor {
                 let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
                 let Some(image) = v.get("image").and_then(|i| i.as_str()) else {
                     let why = v.get("error").and_then(|e| e.as_str()).map(str::to_string).unwrap_or_else(|| match state {
-                        "idle" => "Live screen frames are off: call screen_capture_start, then choose the window to share in Apple's picker.".into(),
-                        "picking" => "Apple's picker is on the iPhone and the person hasn't chosen a window yet.".into(),
+                        "idle" => "Live screen frames are off: call screen_capture_start, then choose the screen in Apple's picker.".into(),
+                        "picking" => "Apple's picker is on the iPhone and the person hasn't chosen a screen yet.".into(),
                         "starting" => "The screen stream is starting; no frame has arrived yet.".into(),
-                        "failed" => "The screen stream failed; screen_capture_status says why.".into(),
+                        "streaming" => "The stream is running but has delivered no complete frame yet.".into(),
+                        "suspended" => "Capture is paused: Rustudio is in the background. The selection is kept, so no picker appears when it comes back; bring Rustudio to the front for frames.".into(),
+                        "failed" => "The screen stream failed; screen_capture_status says why. The selection is kept, so start retries without a picker.".into(),
                         "unsupported" => "This build's SDK has no ScreenCaptureKit, so it can't capture the screen.".into(),
                         _ => "No frame has arrived yet.".into(),
                     });
@@ -2069,7 +2087,9 @@ impl Editor {
                 let height = v.get("height").and_then(|h| h.as_u64()).unwrap_or(0);
                 let age = v.get("ageMs").and_then(|a| a.as_u64()).unwrap_or(0);
                 let frames = v.get("frames").and_then(|f| f.as_u64()).unwrap_or(0);
-                let mut note = format!("{width}x{height}, taken {age} ms ago ({frames} frames since the stream started)");
+                let scope = v.get("scope").and_then(|s| s.as_str()).unwrap_or("app");
+                let session = v.get("session").and_then(|s| s.as_u64()).unwrap_or(0);
+                let mut note = format!("{width}x{height}, taken {age} ms ago ({frames} frames in session {session}, scope {scope})");
                 if age > 2_000 {
                     note += "; the screen hasn't changed since, so this is the screen as it is now";
                 }

@@ -76,7 +76,7 @@ struct SharedState {
 impl SharedState {
     fn repaint(&self) {
         if let Some(c) = &self.ctx {
-            c.request_repaint();
+            crate::native_loop::wake(c);
         }
     }
 }
