@@ -36,7 +36,8 @@ use super::secrets;
 
 pub const OPENAI_ISSUER: &str = "https://auth.openai.com";
 pub const OPENAI_SIWC_REQUIRED_SCOPE: &str = "chatgpt.tokens.use.direct";
-pub const OPENAI_SIWC_SCOPES: &str = "openid profile email offline_access chatgpt.tokens.use.direct";
+pub const OPENAI_SIWC_SCOPES: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+pub const OPENAI_SIWC_RESOURCE: &str = "https://api.openai.com/v1";
 pub const CALLBACK_PATH: &str = "/auth/callback";
 pub const DEFAULT_EXPIRY_LEEWAY_SECS: i64 = 120;
 
@@ -297,8 +298,8 @@ pub fn validate_loopback_redirect_uri(redirect_uri: &str) -> Result<url::Url, St
         return Err("OAuth redirect URI must not contain userinfo.".into());
     }
     let host = parsed.host_str().unwrap_or("");
-    if host != "127.0.0.1" && host != "localhost" {
-        return Err("OAuth redirect URI host must be 127.0.0.1 or localhost.".into());
+    if host != "127.0.0.1" {
+        return Err("OpenAI ChatGPT OAuth loopback redirect host must be 127.0.0.1 (localhost is not accepted).".into());
     }
     if parsed.port().is_none() {
         return Err("OAuth redirect URI must specify an explicit loopback port.".into());
@@ -312,13 +313,33 @@ pub fn validate_loopback_redirect_uri(redirect_uri: &str) -> Result<url::Url, St
     Ok(parsed)
 }
 
+/// Backwards-compatible challenge helper used by unit tests and callers that
+/// already have a registered client. Production sign-in uses the full agent
+/// parameters in build_agent_auth_challenge.
 pub fn build_auth_challenge(
     discovery: &OidcDiscovery,
     client_id: &str,
     redirect_uri: &str,
 ) -> Result<OAuthLoginChallenge, String> {
+    build_agent_auth_challenge(discovery, client_id, redirect_uri, "rustudio-test-host", None, None)
+}
+
+/// Builds the documented Sign in with ChatGPT open-source client flow.
+/// First-time registration uses client_id=dynamic_agent_client and the returned
+/// callback's issued client_id must be persisted before token exchange.
+pub fn build_agent_auth_challenge(
+    discovery: &OidcDiscovery,
+    client_id: &str,
+    redirect_uri: &str,
+    ext_agent_host_id: &str,
+    id_token_hint: Option<&str>,
+    login_hint: Option<&str>,
+) -> Result<OAuthLoginChallenge, String> {
     if client_id.trim().is_empty() {
         return Err("OAuth client_id is empty.".into());
+    }
+    if ext_agent_host_id.trim().is_empty() {
+        return Err("OpenAI OAuth requires a stable ext_agent_host_id.".into());
     }
     validate_oauth_endpoint_url(&discovery.authorization_endpoint, &discovery.issuer)?;
     let _ = validate_loopback_redirect_uri(redirect_uri)?;
@@ -336,6 +357,18 @@ pub fn build_auth_challenge(
         q.append_pair("client_id", client_id.trim());
         q.append_pair("redirect_uri", redirect_uri.trim());
         q.append_pair("scope", OPENAI_SIWC_SCOPES);
+        q.append_pair("resource", OPENAI_SIWC_RESOURCE);
+        q.append_pair("ext_agent_host_id", ext_agent_host_id.trim());
+        if client_id == "dynamic_agent_client" {
+            q.append_pair("agent_name_hint", "Rustudio");
+        } else {
+            if let Some(hint) = id_token_hint.filter(|v| !v.trim().is_empty()) {
+                q.append_pair("id_token_hint", hint);
+            }
+            if let Some(hint) = login_hint.filter(|v| !v.trim().is_empty()) {
+                q.append_pair("login_hint", hint);
+            }
+        }
         q.append_pair("state", &state);
         q.append_pair("nonce", &nonce);
         q.append_pair("code_challenge", &code_challenge);
@@ -352,13 +385,20 @@ pub fn build_auth_challenge(
     })
 }
 
-/// Validates an incoming loopback HTTP callback target (e.g. `"/auth/callback?code=...&state=..."`)
-/// against expected redirect URI and CSRF state, returning the authorization code.
-pub fn validate_callback_request(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthCallback {
+    pub code: String,
+    pub client_id: Option<String>,
+    pub scope: Option<String>,
+}
+
+/// Validates the loopback callback, state and provider error, preserving the
+/// issued client_id returned by OpenAI during first-time dynamic registration.
+pub fn validate_callback_details(
     request_target: &str,
     expected_redirect_uri: &str,
     expected_state: &str,
-) -> Result<String, String> {
+) -> Result<OAuthCallback, String> {
     let expected = validate_loopback_redirect_uri(expected_redirect_uri)?;
     let base_origin = format!(
         "{}://{}:{}",
@@ -380,22 +420,18 @@ pub fn validate_callback_request(
     let mut state: Option<String> = None;
     let mut error: Option<String> = None;
     let mut error_desc: Option<String> = None;
+    let mut client_id: Option<String> = None;
+    let mut scope: Option<String> = None;
     for (k, v) in full.query_pairs() {
         match k.as_ref() {
             "code" => code = Some(v.into_owned()),
             "state" => state = Some(v.into_owned()),
             "error" => error = Some(v.into_owned()),
             "error_description" => error_desc = Some(v.into_owned()),
+            "client_id" => client_id = Some(v.into_owned()),
+            "scope" => scope = Some(v.into_owned()),
             _ => {}
         }
-    }
-
-    if let Some(err) = error {
-        let msg = match error_desc {
-            Some(desc) if !desc.trim().is_empty() => format!("OAuth sign-in denied ({err}): {desc}"),
-            _ => format!("OAuth sign-in denied ({err})."),
-        };
-        return Err(secrets::redact_secrets(&msg, &[]));
     }
 
     let got_state = state
@@ -406,13 +442,33 @@ pub fn validate_callback_request(
     if !constant_time_eq(got_state.as_bytes(), expected_state.as_bytes()) {
         return Err("OAuth callback 'state' mismatch (CSRF protection triggered).".into());
     }
+    if let Some(err) = error {
+        let msg = match error_desc {
+            Some(desc) if !desc.trim().is_empty() => format!("OAuth sign-in denied ({err}): {desc}"),
+            _ => format!("OAuth sign-in denied ({err})."),
+        };
+        return Err(secrets::redact_secrets(&msg, &[]));
+    }
 
     let got_code = code
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "OAuth callback missing authorization 'code'.".to_string())?;
 
-    Ok(got_code)
+    Ok(OAuthCallback {
+        code: got_code,
+        client_id: client_id.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+        scope: scope.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+    })
+}
+
+/// Compatibility wrapper for tests and code paths that need only the code.
+pub fn validate_callback_request(
+    request_target: &str,
+    expected_redirect_uri: &str,
+    expected_state: &str,
+) -> Result<String, String> {
+    Ok(validate_callback_details(request_target, expected_redirect_uri, expected_state)?.code)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -688,69 +744,31 @@ pub fn fetch_oidc_discovery(issuer: &str) -> Result<OidcDiscovery, String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn ensure_registered_client(
     issuer: &str,
-    discovery: &OidcDiscovery,
+    _discovery: &OidcDiscovery,
 ) -> Result<RegisteredOAuthClient, String> {
     if let Some(existing) = load_registered_client(issuer) {
-        return Ok(existing);
+        if existing.client_id != "dynamic_agent_client" {
+            return Ok(existing);
+        }
     }
-    let reg_url = discovery
-        .registration_endpoint
-        .clone()
-        .unwrap_or_else(|| format!("{}/oauth/register", normalize_issuer(issuer)));
-    validate_oauth_endpoint_url(&reg_url, &discovery.issuer)?;
 
-    let ext_agent_host_id = generate_random_urlsafe(16)?;
-    let body = json!({
-        "client_name": "Rustudio",
-        "application_type": "native",
-        "client_type": "dynamic_agent_client",
-        "ext_agent_host_id": ext_agent_host_id,
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
-        "redirect_uris": [
-            "http://127.0.0.1/auth/callback",
-            "http://localhost/auth/callback"
-        ],
-        "scope": OPENAI_SIWC_SCOPES,
-    });
-
-    let agent = oauth_http_agent();
-    let resp = agent
-        .post(&reg_url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
-        .send_json(&body)
-        .map_err(|e| format!("Dynamic OAuth client registration failed: {e}"))?;
-    let status = resp.status().as_u16();
-    let text = resp
-        .into_body()
-        .read_to_string()
-        .map_err(|e| format!("Failed reading registration response: {e}"))?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "OAuth dynamic client registration failed (HTTP {status}): {}",
-            map_siwc_error(&text, &[])
-        ));
-    }
-    let v: J = serde_json::from_str(&text)
-        .map_err(|e| format!("Invalid client registration response JSON: {e}"))?;
-    let client_id = v
-        .get("client_id")
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "OAuth client registration response missing 'client_id'.".to_string())?
-        .to_string();
-
-    let client = RegisteredOAuthClient {
-        issuer: discovery.issuer.clone(),
-        client_id,
-        ext_agent_host_id,
-        registered_at_secs: now_epoch_secs(),
+    // OpenAI's OSS flow does not use a separate /oauth/register endpoint.
+    // First-time registration happens in the browser authorization request;
+    // OpenAI returns the issued client_id to the loopback callback.
+    let host_slot = secrets::OAUTH_OPENAI_HOST_SLOT;
+    let ext_agent_host_id = if let Some(id) = secrets::load_secret(host_slot) {
+        id
+    } else {
+        let id = format!("urn:uuid:{}", generate_random_urlsafe(24)?);
+        secrets::save_secret(host_slot, &id)?;
+        id
     };
-    save_registered_client(&client)?;
-    Ok(client)
+    Ok(RegisteredOAuthClient {
+        issuer: normalize_issuer(issuer).to_string(),
+        client_id: "dynamic_agent_client".into(),
+        ext_agent_host_id,
+        registered_at_secs: 0,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -790,6 +808,7 @@ pub fn exchange_code_for_session(
         ("redirect_uri", redirect_uri),
         ("client_id", client_id),
         ("code_verifier", code_verifier),
+        ("resource", OPENAI_SIWC_RESOURCE),
     ];
     let agent = oauth_http_agent();
     let resp = agent
@@ -893,6 +912,7 @@ pub fn refresh_openai_session_with_discovery(
             ("grant_type", "refresh_token"),
             ("refresh_token", rt),
             ("client_id", current.client_id.as_str()),
+            ("resource", OPENAI_SIWC_RESOURCE),
         ])
         .map_err(|e| {
             secrets::redact_secrets(&format!("OAuth token refresh request failed: {e}"), &[rt])
@@ -1240,6 +1260,8 @@ fn run_native_pkce_flow(
         return Err("__canceled__".into());
     }
     let client = ensure_registered_client(issuer, &discovery)?;
+    let previous_session = load_openai_session()
+        .filter(|session| session.client_id == client.client_id);
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed binding loopback OAuth callback listener: {e}"))?;
@@ -1252,7 +1274,14 @@ fn run_native_pkce_flow(
         .map_err(|e| format!("Failed setting callback listener non-blocking: {e}"))?;
 
     let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
-    let challenge = build_auth_challenge(&discovery, &client.client_id, &redirect_uri)?;
+    let challenge = build_agent_auth_challenge(
+        &discovery,
+        &client.client_id,
+        &redirect_uri,
+        &client.ext_agent_host_id,
+        previous_session.as_ref().and_then(|session| session.id_token.as_deref()),
+        previous_session.as_ref().and_then(|session| session.email.as_deref()),
+    )?;
     let _ = tx.send(OAuthUiProgress::WaitingBrowser(challenge.authorize_url.clone()));
 
     #[cfg(target_os = "ios")]
@@ -1300,11 +1329,29 @@ fn run_native_pkce_flow(
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::dismiss_auth_session();
 
-    let code = validate_callback_request(&callback_target, &redirect_uri, &challenge.state)?;
+    let callback = validate_callback_details(&callback_target, &redirect_uri, &challenge.state)?;
+    let issued_client_id = if client.client_id == "dynamic_agent_client" {
+        callback.client_id.as_deref()
+            .filter(|id| id.starts_with("oaiapp_"))
+            .ok_or_else(|| "OpenAI did not return the issued client_id for first-time registration.".to_string())?
+            .to_string()
+    } else {
+        if callback.client_id.as_deref().is_some_and(|id| id != client.client_id) {
+            return Err("OpenAI OAuth callback client_id did not match the saved registration.".into());
+        }
+        client.client_id.clone()
+    };
+    let registered = RegisteredOAuthClient {
+        issuer: discovery.issuer.clone(),
+        client_id: issued_client_id.clone(),
+        ext_agent_host_id: client.ext_agent_host_id.clone(),
+        registered_at_secs: if client.client_id == "dynamic_agent_client" { now_epoch_secs() } else { client.registered_at_secs },
+    };
+    save_registered_client(&registered)?;
     exchange_code_for_session(
         &discovery,
-        &client.client_id,
-        &code,
+        &issued_client_id,
+        &callback.code,
         &redirect_uri,
         &challenge.code_verifier,
         Some(&challenge.nonce),
