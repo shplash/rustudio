@@ -1470,6 +1470,25 @@ impl Editor {
             }
         }
 
+        // A voice delegation must always receive a terminal outcome. If the
+        // agent could not start, returned an incomplete response, or failed after
+        // retries, report that fact instead of leaving the Live delegation open.
+        if !self.assistant.is_busy()
+            && !self.assistant.voice_completion_pending
+            && self.assistant.active_voice_delegation_id.is_some()
+        {
+            if let Some(delegation_id) = self.assistant.active_voice_delegation_id.take() {
+                self.assistant.active_voice_thread_id = None;
+                let detail = self.assistant.last_error.clone()
+                    .unwrap_or_else(|| "The backend turn ended without a confirmed completion event.".into());
+                let _ = self.assistant.voice_replies.push(voice::VoiceReply {
+                    delegation_id,
+                    status: voice::VoiceReplyStatus::Failed,
+                    text: detail,
+                });
+            }
+        }
+
         // Voice transcripts are serialized onto the editor thread. Never pass a
         // voice interruption into cancel_active(): a Play/test/tool operation
         // keeps running, and the next utterance waits until the agent is idle.
