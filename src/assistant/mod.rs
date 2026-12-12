@@ -16,6 +16,7 @@ pub mod secrets;
 pub mod thinking;
 pub mod tools;
 pub mod ui;
+pub mod voice;
 
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
@@ -653,6 +654,8 @@ pub struct Assistant {
     pub hub_tab: HubTab,
     pub hub_draft: HubUiDraft,
     pub oauth: oauth::OAuthUiState,
+    /// Thread-safe ingress for finalized GPT-Live transcripts.
+    pub voice_commands: voice::InboundCommandQueue,
     pub summary_modal: Option<CompactMarker>,
     pub compaction: Option<ActiveCompaction>,
     pub compaction_notice: Option<(String, bool)>,
@@ -706,6 +709,7 @@ impl Default for Assistant {
             hub_tab: HubTab::Model,
             hub_draft: HubUiDraft::default(),
             oauth: oauth::OAuthUiState::default(),
+            voice_commands: voice::InboundCommandQueue::default(),
             summary_modal: None,
             compaction: None,
             compaction_notice: None,
@@ -1423,6 +1427,22 @@ impl Editor {
         // Advance queued tool calls or fire follow-up conversation turn.
         self.assistant_advance_tool_queue();
 
+        // Voice transcripts are serialized onto the editor thread. Never pass a
+        // voice interruption into cancel_active(): a Play/test/tool operation
+        // keeps running, and the next utterance waits until the agent is idle.
+        if !self.assistant.is_busy() {
+            if let Some(command) = self.assistant.voice_commands.pop_front() {
+                if command.thread_id == self.assistant.active_thread_id {
+                    self.assistant_send_user_message(command.text);
+                } else {
+                    self.assistant.last_error = Some(
+                        "A queued voice request was discarded because its conversation changed."
+                            .into(),
+                    );
+                }
+            }
+        }
+
         // Keep redrawing smoothly while streaming, compacting, authenticating, or discovering models.
         if self.assistant.is_busy()
             || self.assistant.oauth.in_progress
@@ -1466,6 +1486,28 @@ impl Editor {
         {
             wasm_bindgen_futures::spawn_local(run_web_worker(session, cmd_rx, evt_tx, ctx));
         }
+    }
+
+    /// Queue a finalized GPT-Live transcript for the active thread. This method
+    /// is safe to call from a network/audio worker because it only touches the
+    /// thread-safe queue; all editor state changes happen inside assistant_tick.
+    pub fn assistant_enqueue_voice_command(
+        &self,
+        id: String,
+        text: String,
+        delegation_id: Option<String>,
+    ) -> Result<(), String> {
+        self.assistant.voice_commands.enqueue(voice::VoiceCommand {
+            id,
+            thread_id: self.assistant.active_thread_id.clone(),
+            text,
+            delegation_id,
+        })
+    }
+
+    /// Returns a producer handle for native voice-session workers.
+    pub fn assistant_voice_command_queue(&self) -> voice::InboundCommandQueue {
+        self.assistant.voice_commands.clone()
     }
 
     /// Sends a new user prompt in the active thread.
