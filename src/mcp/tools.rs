@@ -235,11 +235,6 @@ pub static TOOLS: &[ToolDef] = &[
 
 /// Tools that require native disk/plugin access are hidden on `wasm32`.
 pub fn available_on_target(name: &str) -> bool {
-    // Live screen frames come from the iOS app; no other target has the bridge.
-    #[cfg(not(target_os = "ios"))]
-    if IOS_SCREEN_TOOLS.contains(&name) {
-        return false;
-    }
     #[cfg(target_arch = "wasm32")]
     {
         !matches!(
@@ -329,8 +324,7 @@ mod tests {
     #[test]
     fn every_schema_parses_and_names_are_unique() {
         let list = list();
-        // Every tool this target can run is listed: the iOS screen frame tools
-        // are listed only where the ScreenCaptureKit bridge is.
+        // Every tool this target can run is listed.
         assert_eq!(list.len(), TOOLS.iter().filter(|t| available_on_target(t.name)).count());
         let mut names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
         names.sort();
