@@ -656,6 +656,12 @@ pub struct Assistant {
     pub oauth: oauth::OAuthUiState,
     /// Thread-safe ingress for finalized GPT-Live transcripts.
     pub voice_commands: voice::InboundCommandQueue,
+    /// Results returned to the active GPT-Live delegation session.
+    pub voice_replies: voice::OutboundReplyQueue,
+    /// Delegation currently being serviced by the existing editor agent loop.
+    pub active_voice_delegation_id: Option<String>,
+    pub active_voice_thread_id: Option<String>,
+    pub voice_completion_pending: bool,
     pub summary_modal: Option<CompactMarker>,
     pub compaction: Option<ActiveCompaction>,
     pub compaction_notice: Option<(String, bool)>,
@@ -710,6 +716,10 @@ impl Default for Assistant {
             hub_draft: HubUiDraft::default(),
             oauth: oauth::OAuthUiState::default(),
             voice_commands: voice::InboundCommandQueue::default(),
+            voice_replies: voice::OutboundReplyQueue::default(),
+            active_voice_delegation_id: None,
+            active_voice_thread_id: None,
+            voice_completion_pending: false,
             summary_modal: None,
             compaction: None,
             compaction_notice: None,
@@ -1018,6 +1028,15 @@ impl Assistant {
     }
 
     pub fn cancel_active(&mut self) {
+        if let Some(delegation_id) = self.active_voice_delegation_id.take() {
+            let _ = self.voice_replies.push(voice::VoiceReply {
+                delegation_id,
+                status: voice::VoiceReplyStatus::Cancelled,
+                text: "The backend task was cancelled before completion.".into(),
+            });
+        }
+        self.active_voice_thread_id = None;
+        self.voice_completion_pending = false;
         if let Some(flag) = self.byok_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -1427,13 +1446,42 @@ impl Editor {
         // Advance queued tool calls or fire follow-up conversation turn.
         self.assistant_advance_tool_queue();
 
+        // Deliver a completed Sol turn to its originating GPT-Live delegation.
+        // This happens only after tool execution/approval has fully settled.
+        if self.assistant.voice_completion_pending && !self.assistant.is_busy() {
+            self.assistant.voice_completion_pending = false;
+            if let (Some(delegation_id), Some(thread_id)) = (
+                self.assistant.active_voice_delegation_id.take(),
+                self.assistant.active_voice_thread_id.take(),
+            ) {
+                let answer = self.assistant.threads.iter()
+                    .find(|thread| thread.id == thread_id)
+                    .and_then(|thread| thread.messages.iter().rev()
+                        .find(|message| message.role == "assistant"))
+                    .map(|message| message.text.trim().to_string())
+                    .filter(|text| !text.is_empty());
+                if let Some(text) = answer {
+                    let _ = self.assistant.voice_replies.push(voice::VoiceReply {
+                        delegation_id,
+                        status: voice::VoiceReplyStatus::Completed,
+                        text,
+                    });
+                }
+            }
+        }
+
         // Voice transcripts are serialized onto the editor thread. Never pass a
         // voice interruption into cancel_active(): a Play/test/tool operation
         // keeps running, and the next utterance waits until the agent is idle.
         if !self.assistant.is_busy() {
             if let Some(command) = self.assistant.voice_commands.pop_front() {
                 if command.thread_id == self.assistant.active_thread_id {
+                    let delegation_id = command.delegation_id;
+                    let thread_id = command.thread_id;
                     self.assistant_send_user_message(command.text);
+                    self.assistant.active_voice_delegation_id = delegation_id;
+                    self.assistant.active_voice_thread_id = Some(thread_id);
+                    self.assistant.voice_completion_pending = false;
                 } else {
                     self.assistant.last_error = Some(
                         "A queued voice request was discarded because its conversation changed."
@@ -2890,6 +2938,18 @@ impl Editor {
                 }
             }
             StreamEvent::MessageStop => {
+                let has_tool_calls = self.assistant.threads.iter()
+                    .find(|thread| thread.id == thread_id)
+                    .and_then(|thread| thread.messages.get(msg_index))
+                    .is_some_and(|message| !message.tool_calls.is_empty());
+                if self.assistant.active_voice_delegation_id.is_some()
+                    && !has_tool_calls
+                    && stream.stop_reason.as_deref().is_some_and(|reason| {
+                        matches!(reason, "message_end" | "end_turn" | "stop")
+                    })
+                {
+                    self.assistant.voice_completion_pending = true;
+                }
                 finish_turn = true;
             }
             StreamEvent::Error { code, message } => {
