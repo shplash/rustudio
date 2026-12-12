@@ -448,14 +448,19 @@ fn render_message_actions_with_compact(
     }
     let copied = assistant_is_copied(ui.ctx(), msg_key);
     let mut compact_clicked = false;
+    // Give the action row the full transcript width and allow it to wrap on
+    // narrow dock/mobile layouts instead of painting controls beyond the edge.
+    let action_width = ui.available_width().max(1.0);
+    ui.set_width(action_width);
+    ui.set_max_width(action_width);
     let draw_btns = |ui: &mut egui::Ui, compact_clicked: &mut bool| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = 5.0;
         let copy_lbl = if copied { "Copied" } else { "Copy" };
         if ui
             .add(
                 egui::Button::new(
                     RichText::new(copy_lbl)
-                        .size(10.5)
+                        .size(11.5)
                         .color(if copied { OK_GREEN } else { text_faint() }),
                 )
                 .fill(Color32::TRANSPARENT)
@@ -469,7 +474,7 @@ fn render_message_actions_with_compact(
         }
         if ui
             .add(
-                egui::Button::new(RichText::new("Select").size(10.5).color(text_faint()))
+                egui::Button::new(RichText::new("Select").size(11.5).color(text_faint()))
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(4)),
@@ -485,7 +490,7 @@ fn render_message_actions_with_compact(
                 .add(
                     egui::Button::new(
                         RichText::new("Compact here")
-                            .size(10.5)
+                            .size(11.5)
                             .color(text_faint()),
                     )
                     .fill(Color32::TRANSPARENT)
@@ -499,13 +504,15 @@ fn render_message_actions_with_compact(
         }
     };
     if align_right {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.set_width(action_width);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 draw_btns(ui, &mut compact_clicked);
             });
         });
     } else {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.set_width(action_width);
             draw_btns(ui, &mut compact_clicked);
         });
     }
