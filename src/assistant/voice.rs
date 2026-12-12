@@ -653,6 +653,7 @@ fn run_live_session(
     let mut started = false;
     let mut closing = false;
     let mut close_deadline = None;
+    let mut pending_failure: Option<String> = None;
 
     loop {
         if !closing && stop_rx.try_recv().is_ok() {
@@ -690,11 +691,19 @@ fn run_live_session(
                 match event {
                     LiveServerEvent::SessionStarted { session_id } => {
                         if started { continue; }
-                        rustudio_core::ios_ffi::voice_start_capture()?;
                         started = true;
-                        update_voice_snapshot(&snapshot, |state| {
-                            state.status = VoiceSessionStatus::Listening { session_id };
-                        });
+                        match rustudio_core::ios_ffi::voice_start_capture() {
+                            Ok(()) => update_voice_snapshot(&snapshot, |state| {
+                                state.status = VoiceSessionStatus::Listening { session_id };
+                            }),
+                            Err(error) => {
+                                pending_failure = Some(error);
+                                send_live_json(&mut socket, session_close_event(&next_live_event_id()))?;
+                                closing = true;
+                                close_deadline = Some(Instant::now() + Duration::from_secs(15));
+                                update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Closing);
+                            }
+                        }
                     }
                     LiveServerEvent::InputTranscriptDelta { start_ms, end_ms, delta } => {
                         update_voice_snapshot(&snapshot, |state| state.user_transcript.push_str(&delta));
@@ -725,12 +734,26 @@ fn run_live_session(
                     }
                     LiveServerEvent::SessionClosed => {
                         rustudio_core::ios_ffi::voice_stop_capture();
-                        update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Closed);
                         let _ = socket.close(None);
+                        if let Some(error) = pending_failure.take() {
+                            update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Failed(error.clone()));
+                            return Err(error);
+                        }
+                        update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Closed);
                         return Ok(());
                     }
                     LiveServerEvent::Error { code, message } => {
-                        return Err(format!("GPT-Live error ({code}): {message}"));
+                        let error = format!("GPT-Live error ({code}): {message}");
+                        if started && !closing {
+                            pending_failure = Some(error);
+                            rustudio_core::ios_ffi::voice_stop_capture();
+                            send_live_json(&mut socket, session_close_event(&next_live_event_id()))?;
+                            closing = true;
+                            close_deadline = Some(Instant::now() + Duration::from_secs(15));
+                            update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Closing);
+                        } else {
+                            return Err(error);
+                        }
                     }
                     LiveServerEvent::Other(_) => {}
                 }
