@@ -117,6 +117,7 @@ jobs:
           # screen-capture mode must not remain in the built application.
           echo "$PLIST" | grep -A5 'UIBackgroundModes' | tee /tmp/background-modes.txt
           grep -q 'location' /tmp/background-modes.txt
+          grep -q 'fetch' /tmp/background-modes.txt
           if grep -q 'screen-capture' /tmp/background-modes.txt; then
             echo "::error::Obsolete screen-capture background mode remains"
             exit 1
@@ -153,7 +154,7 @@ jobs:
             echo "- IPA: \`$(basename "$IPA")\`, $(du -h "$IPA" | cut -f1)"
             echo ""
             echo "ScreenCaptureKit is linked for gameplay recording."
-            echo "The Core Location keep-alive bridge and location background mode"
+            echo "The Core Location keep-alive bridge, location mode and Background App Refresh mode"
             echo "are present; the old live visual-inspection stream is removed."
             echo ""
             echo "On the phone: enable MCP Server + Background Keep-Alive in Rustudio."
