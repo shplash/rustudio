@@ -2,11 +2,11 @@
 //  McpBackgroundKeepAlive.swift
 //  Optional iOS background servicing for Rustudio's MCP server.
 //
-//  This adapts Minis' single-session Core Location keep-alive pattern. The
-//  person must opt in from MCP settings. The service arms 15 seconds after
-//  backgrounding, shows Apple's location-use indicator, and stops on foreground
-//  return or when MCP/the setting is disabled. Update payloads are discarded:
-//  no coordinates are read, stored, logged or sent.
+//  The user explicitly opts in. Location permission is requested immediately,
+//  independently of whether an MCP client is already connected. Once a client
+//  is connected, the Core Location activity and live-updates stream are started
+//  while the app is foregrounded so iOS can continue them after backgrounding.
+//  Update payloads are discarded: no coordinates are read, stored, logged or sent.
 //
 
 import CoreLocation
@@ -19,13 +19,11 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
 
     private let locationManager = CLLocationManager()
     private var enabled = false
-    private var appIsInBackground = UIApplication.shared.applicationState == .background
-    private var armTimer: Timer?
+    private var hasConnectedClient = false
     private var backgroundActivitySession: AnyObject?
     private var serviceSession: AnyObject?
     private var liveUpdatesTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
-    private let armDelay: TimeInterval = 15
 
     private override init() {
         super.init()
@@ -33,20 +31,30 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
         installLifecycleObservers()
     }
 
-    func setEnabled(_ value: Bool) {
-        guard enabled != value else { return }
-        enabled = value
-        NSLog("[RustudioMCPKeepAlive] enabled=%@", value ? "yes" : "no")
-        guard value else {
+    func setConfiguration(enabled newEnabled: Bool, clientActive newClientActive: Bool) {
+        let enabledChanged = enabled != newEnabled
+        let clientChanged = hasConnectedClient != newClientActive
+        guard enabledChanged || clientChanged else { return }
+        enabled = newEnabled
+        hasConnectedClient = newClientActive
+        NSLog("[RustudioMCPKeepAlive] enabled=%@ client=%@",
+              enabled ? "yes" : "no", hasConnectedClient ? "yes" : "no")
+
+        guard enabled else {
             stopBackgroundLocation()
             invalidateServiceSession()
             return
         }
-        // Ask only after explicit opt-in, and only while Rustudio is foregrounded.
-        if !appIsInBackground {
-            requestOrPrepareAuthorization()
-        } else {
-            scheduleBackgroundArm()
+
+        // Do not gate the permission prompt on an already-paired MCP client.
+        requestOrPrepareAuthorization()
+        guard hasConnectedClient else {
+            stopBackgroundLocation()
+            return
+        }
+        if locationManager.authorizationStatus == .authorizedWhenInUse
+            || locationManager.authorizationStatus == .authorizedAlways {
+            startBackgroundLocation()
         }
     }
 
@@ -79,7 +87,7 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
             locationManager.requestWhenInUseAuthorization()
         case .authorizedWhenInUse, .authorizedAlways:
             prepareServiceSession()
-            if appIsInBackground { scheduleBackgroundArm() }
+            if hasConnectedClient { startBackgroundLocation() }
         case .denied, .restricted:
             NSLog("[RustudioMCPKeepAlive] Permission unavailable; enable Location access in iOS Settings")
         @unknown default:
@@ -92,7 +100,7 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
         switch manager.authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
             prepareServiceSession()
-            if appIsInBackground { scheduleBackgroundArm() }
+            if hasConnectedClient { startBackgroundLocation() }
         case .denied, .restricted:
             stopBackgroundLocation()
             invalidateServiceSession()
@@ -105,43 +113,25 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
     }
 
     private func prepareServiceSession() {
-        // iOS 18+ supports an explicit service-session declaration. iOS 17
-        // uses Core Location's implicit When In Use authorization behavior.
         if #available(iOS 18.0, *), serviceSession == nil {
             serviceSession = CLServiceSession(authorization: .whenInUse)
         }
     }
 
     private func enteredBackground() {
-        appIsInBackground = true
-        guard enabled else { return }
-        scheduleBackgroundArm()
+        // Normally already active from the foreground. Recovery must be
+        // immediate; an ordinary timer may never fire after iOS suspends us.
+        guard enabled, hasConnectedClient, liveUpdatesTask == nil else { return }
+        startBackgroundLocation()
     }
 
     private func enteredForeground() {
-        appIsInBackground = false
-        armTimer?.invalidate()
-        armTimer = nil
-        stopBackgroundLocation()
-    }
-
-    private func scheduleBackgroundArm() {
-        guard enabled, appIsInBackground, armTimer == nil, liveUpdatesTask == nil else { return }
-        NSLog("[RustudioMCPKeepAlive] arming in %ds", Int(armDelay))
-        let timer = Timer(timeInterval: armDelay, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.armTimer = nil
-                guard self.enabled, self.appIsInBackground else { return }
-                self.startBackgroundLocation()
-            }
-        }
-        armTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        // Keep the stream alive while the paired MCP client is active. This
+        // ensures it is established before the next background transition.
     }
 
     private func startBackgroundLocation() {
-        guard enabled, appIsInBackground, liveUpdatesTask == nil else { return }
+        guard enabled, hasConnectedClient, liveUpdatesTask == nil else { return }
         guard #available(iOS 17.0, *) else {
             NSLog("[RustudioMCPKeepAlive] Requires iOS 17 or later")
             return
@@ -156,16 +146,15 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
             return
         }
 
-        // The OS-visible Core Location activity indicator is intentional.
+        // Create both while foregrounded; Core Location continues the activity
+        // when iOS backgrounds the app. Location values are intentionally unused.
         backgroundActivitySession = CLBackgroundActivitySession()
         liveUpdatesTask = Task { @MainActor [weak self] in
             do {
                 for try await _ in CLLocationUpdate.liveUpdates(.otherNavigation) {
-                    guard let self, self.enabled, self.appIsInBackground, !Task.isCancelled else {
+                    guard let self, self.enabled, self.hasConnectedClient, !Task.isCancelled else {
                         break
                     }
-                    // Do not inspect any update field. Location is not part of
-                    // Rustudio's MCP keep-alive data or network protocol.
                 }
             } catch {
                 if !Task.isCancelled {
@@ -182,8 +171,6 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
     }
 
     private func stopBackgroundLocation() {
-        armTimer?.invalidate()
-        armTimer = nil
         let hadActivity = liveUpdatesTask != nil || backgroundActivitySession != nil
         liveUpdatesTask?.cancel()
         liveUpdatesTask = nil
@@ -205,8 +192,11 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
 }
 
 @_cdecl("rustudio_ios_mcp_background_keepalive_set_enabled")
-public func rustudio_ios_mcp_background_keepalive_set_enabled(_ enabled: Int32) {
+public func rustudio_ios_mcp_background_keepalive_set_enabled(_ enabled: Int32, _ clientActive: Int32) {
     Task { @MainActor in
-        RustudioMcpBackgroundKeepAlive.shared.setEnabled(enabled != 0)
+        RustudioMcpBackgroundKeepAlive.shared.setConfiguration(
+            enabled: enabled != 0,
+            clientActive: clientActive != 0
+        )
     }
 }
