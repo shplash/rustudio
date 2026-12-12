@@ -138,6 +138,7 @@ jobs:
           grep -q 'requestWhenInUseAuthorization' tools/ios/Sources/McpBackgroundKeepAlive.swift
           grep -q 'CLBackgroundActivitySession' tools/ios/Sources/McpBackgroundKeepAlive.swift
           grep -q 'setConfiguration(enabled newEnabled: Bool, clientActive newClientActive: Bool)' tools/ios/Sources/McpBackgroundKeepAlive.swift
+          grep -q 'self.settings.background_keepalive,' src/mcp/mod.rs
           grep -q 'rustudio_ios_mcp_background_keepalive_set_enabled(_ enabled: Int32, _ clientActive: Int32)' tools/ios/Sources/McpBackgroundKeepAlive.swift
           grep -q 'rustudio_ios_mcp_background_keepalive_set_enabled(enabled: i32, client_active: i32)' crates/rustudio-core/src/ios_ffi.rs
           if grep -q 'scheduleBackgroundArm\|armDelay\|armTimer' tools/ios/Sources/McpBackgroundKeepAlive.swift; then
