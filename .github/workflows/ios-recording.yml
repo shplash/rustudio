@@ -60,6 +60,16 @@ jobs:
           fi
           ls "$FRAMEWORK" | head -n 20
 
+      - name: Check keep-alive permission and lifecycle source
+        run: |
+          set -eu
+          grep -q 'requestWhenInUseAuthorization' tools/ios/Sources/McpBackgroundKeepAlive.swift
+          grep -q 'setConfiguration(enabled newEnabled' tools/ios/Sources/McpBackgroundKeepAlive.swift
+          if grep -q 'scheduleBackgroundArm\|armDelay' tools/ios/Sources/McpBackgroundKeepAlive.swift; then
+            echo "::error::Keep-alive must not depend on a delayed background timer"
+            exit 1
+          fi
+
       - name: Build the iOS bundle
         env:
           IOS_BUILD_NUMBER: ${{ github.run_number }}
