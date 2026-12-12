@@ -1,4 +1,4 @@
-name: iOS IPA (recording and MCP background keep-alive)
+name: iOS IPA (gameplay MP4 recording and MCP background keep-alive)
 
 # Builds the iOS .ipa with gameplay recording and optional Core Location MCP keep-alive.
 #
