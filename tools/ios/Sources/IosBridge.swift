@@ -847,6 +847,9 @@ private final class RustudioIosBridge: NSObject {
 
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        // Enable the system voice-processing path for echo cancellation and
+        // acoustic feedback control while GPT-Live is playing and listening.
+        try? input.setVoiceProcessingEnabled(true)
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
               let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true),
