@@ -496,3 +496,269 @@ mod tests {
         assert_eq!(consumer.pop_front().unwrap().text, "inspect the place");
     }
 }
+
+#[cfg(target_os = "ios")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoiceSessionStatus {
+    Connecting,
+    Listening { session_id: String },
+    Closing,
+    Closed,
+    Failed(String),
+}
+
+#[cfg(target_os = "ios")]
+#[derive(Clone, Debug)]
+pub struct VoiceSessionSnapshot {
+    pub status: VoiceSessionStatus,
+    pub user_transcript: String,
+    pub assistant_transcript: String,
+}
+
+#[cfg(target_os = "ios")]
+pub struct VoiceSessionHandle {
+    stop_tx: std::sync::mpsc::Sender<()>,
+    snapshot: std::sync::Arc<std::sync::Mutex<VoiceSessionSnapshot>>,
+}
+
+#[cfg(target_os = "ios")]
+impl VoiceSessionHandle {
+    pub fn start(
+        api_key: String,
+        thread_id: String,
+        commands: InboundCommandQueue,
+        replies: OutboundReplyQueue,
+    ) -> Result<Self, String> {
+        if api_key.trim().is_empty() {
+            return Err("GPT-Live requires an OpenAI API key. ChatGPT OAuth is for the Responses API and cannot authenticate a Live session.".into());
+        }
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let snapshot = std::sync::Arc::new(std::sync::Mutex::new(VoiceSessionSnapshot {
+            status: VoiceSessionStatus::Connecting,
+            user_transcript: String::new(),
+            assistant_transcript: String::new(),
+        }));
+        let worker_snapshot = snapshot.clone();
+        std::thread::Builder::new()
+            .name("rustudio-gpt-live".into())
+            .spawn(move || {
+                let result = run_live_session(api_key, thread_id, commands, replies, stop_rx, worker_snapshot.clone());
+                if let Err(error) = result {
+                    update_voice_snapshot(&worker_snapshot, |state| {
+                        state.status = VoiceSessionStatus::Failed(error);
+                    });
+                }
+                rustudio_core::ios_ffi::voice_stop_capture();
+            })
+            .map_err(|error| format!("Could not start GPT-Live worker: {error}"))?;
+        Ok(Self { stop_tx, snapshot })
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(());
+    }
+
+    pub fn snapshot(&self) -> VoiceSessionSnapshot {
+        self.snapshot.lock().map(|state| state.clone()).unwrap_or(VoiceSessionSnapshot {
+            status: VoiceSessionStatus::Failed("Voice session state is unavailable.".into()),
+            user_transcript: String::new(),
+            assistant_transcript: String::new(),
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.snapshot().status,
+            VoiceSessionStatus::Connecting | VoiceSessionStatus::Listening { .. } | VoiceSessionStatus::Closing
+        )
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl Drop for VoiceSessionHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn update_voice_snapshot(
+    snapshot: &std::sync::Arc<std::sync::Mutex<VoiceSessionSnapshot>>,
+    update: impl FnOnce(&mut VoiceSessionSnapshot),
+) {
+    if let Ok(mut state) = snapshot.lock() {
+        update(&mut state);
+    }
+}
+
+#[cfg(target_os = "ios")]
+type LiveSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+#[cfg(target_os = "ios")]
+fn send_live_json(socket: &mut LiveSocket, event: JsonValue) -> Result<(), String> {
+    socket
+        .send(tungstenite::Message::Text(event.to_string().into()))
+        .map_err(|error| format!("GPT-Live send failed: {error}"))
+}
+
+#[cfg(target_os = "ios")]
+fn set_live_read_timeout(socket: &mut LiveSocket) {
+    use tungstenite::stream::MaybeTlsStream;
+    let timeout = Some(std::time::Duration::from_millis(25));
+    match socket.get_mut() {
+        MaybeTlsStream::Plain(stream) => { let _ = stream.set_read_timeout(timeout); }
+        MaybeTlsStream::Rustls(stream) => { let _ = stream.sock.set_read_timeout(timeout); }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn next_live_event_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("rustudio-live-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(target_os = "ios")]
+fn run_live_session(
+    api_key: String,
+    thread_id: String,
+    commands: InboundCommandQueue,
+    replies: OutboundReplyQueue,
+    stop_rx: std::sync::mpsc::Receiver<()>,
+    snapshot: std::sync::Arc<std::sync::Mutex<VoiceSessionSnapshot>>,
+) -> Result<(), String> {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+    use std::time::{Duration, Instant};
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::http::HeaderValue;
+    use tungstenite::{connect, Message};
+
+    const ENDPOINT: &str = "wss://api.openai.com/v1/live/sessions";
+    let mut request = ENDPOINT
+        .into_client_request()
+        .map_err(|error| format!("Invalid GPT-Live WebSocket request: {error}"))?;
+    let authorization = HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
+        .map_err(|error| format!("Invalid OpenAI API key header: {error}"))?;
+    request.headers_mut().insert("Authorization", authorization);
+
+    let (mut socket, _) = connect(request)
+        .map_err(|error| format!("Could not connect to GPT-Live: {error}"))?;
+    set_live_read_timeout(&mut socket);
+    send_live_json(&mut socket, session_start_event(&next_live_event_id()))?;
+
+    let mut router = LiveClientDelegationRouter::new(thread_id)?;
+    let startup_deadline = Instant::now() + Duration::from_secs(30);
+    let mut started = false;
+    let mut closing = false;
+    let mut close_deadline = None;
+
+    loop {
+        if !closing && stop_rx.try_recv().is_ok() {
+            rustudio_core::ios_ffi::voice_stop_capture();
+            if started {
+                send_live_json(&mut socket, session_close_event(&next_live_event_id()))?;
+                closing = true;
+                close_deadline = Some(Instant::now() + Duration::from_secs(15));
+                update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Closing);
+            } else {
+                return Err("Voice Mode was stopped before GPT-Live finished starting.".into());
+            }
+        }
+
+        if started && !closing {
+            while let Some(encoded) = rustudio_core::ios_ffi::voice_pop_audio_chunk() {
+                let pcm = BASE64.decode(encoded.as_bytes())
+                    .map_err(|error| format!("Invalid native microphone chunk: {error}"))?;
+                let event = input_audio_append_event(&next_live_event_id(), &pcm)?;
+                send_live_json(&mut socket, event)?;
+            }
+            while let Some(reply) = replies.pop_front() {
+                let event = commentary_append_event(
+                    &next_live_event_id(),
+                    &reply.delegation_id,
+                    &reply.text,
+                )?;
+                send_live_json(&mut socket, event)?;
+            }
+        }
+
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let event = parse_server_event(text.as_ref())?;
+                match event {
+                    LiveServerEvent::SessionStarted { session_id } => {
+                        if started { continue; }
+                        rustudio_core::ios_ffi::voice_start_capture()?;
+                        started = true;
+                        update_voice_snapshot(&snapshot, |state| {
+                            state.status = VoiceSessionStatus::Listening { session_id };
+                        });
+                    }
+                    LiveServerEvent::InputTranscriptDelta { start_ms, end_ms, delta } => {
+                        update_voice_snapshot(&snapshot, |state| state.user_transcript.push_str(&delta));
+                        router.handle(
+                            LiveServerEvent::InputTranscriptDelta { start_ms, end_ms, delta },
+                            &commands,
+                        )?;
+                    }
+                    LiveServerEvent::OutputTranscriptDelta { delta, .. } => {
+                        update_voice_snapshot(&snapshot, |state| state.assistant_transcript.push_str(&delta));
+                    }
+                    LiveServerEvent::DelegationCreated { delegation_id, target, offset_ms } => {
+                        if let Err(error) = router.handle(
+                            LiveServerEvent::DelegationCreated { delegation_id: delegation_id.clone(), target, offset_ms },
+                            &commands,
+                        ) {
+                            let _ = replies.push(VoiceReply {
+                                delegation_id,
+                                status: VoiceReplyStatus::Failed,
+                                text: format!("I couldn't safely route that request to Studio: {error}"),
+                            });
+                        }
+                    }
+                    LiveServerEvent::OutputAudioDelta { audio_b64 } => {
+                        let pcm = BASE64.decode(audio_b64.as_bytes())
+                            .map_err(|error| format!("Invalid GPT-Live output audio: {error}"))?;
+                        rustudio_core::ios_ffi::voice_play_audio(&pcm);
+                    }
+                    LiveServerEvent::SessionClosed => {
+                        rustudio_core::ios_ffi::voice_stop_capture();
+                        update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Closed);
+                        let _ = socket.close(None);
+                        return Ok(());
+                    }
+                    LiveServerEvent::Error { code, message } => {
+                        return Err(format!("GPT-Live error ({code}): {message}"));
+                    }
+                    LiveServerEvent::Other(_) => {}
+                }
+            }
+            Ok(Message::Ping(payload)) => {
+                socket.send(Message::Pong(payload))
+                    .map_err(|error| format!("GPT-Live ping response failed: {error}"))?;
+            }
+            Ok(Message::Close(_)) => {
+                if closing {
+                    return Err("GPT-Live disconnected before confirming session.closed.".into());
+                }
+                return Err("GPT-Live disconnected unexpectedly.".into());
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) if closing => {
+                return Err("GPT-Live disconnected before confirming session.closed.".into());
+            }
+            Err(error) => return Err(format!("GPT-Live receive failed: {error}")),
+        }
+
+        if !started && Instant::now() >= startup_deadline {
+            return Err("Timed out waiting for GPT-Live session.started.".into());
+        }
+        if closing && close_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("GPT-Live did not confirm session.closed within 15 seconds.".into());
+        }
+    }
+}
