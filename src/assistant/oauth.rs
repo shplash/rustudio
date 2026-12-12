@@ -1518,7 +1518,7 @@ mod tests {
         assert!(first.starts_with("urn:uuid:"));
         assert_eq!(first.len(), "urn:uuid:xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".len());
         assert_ne!(first, second);
-        assert_eq!(first.as_bytes()[19], b'4');
+        assert_eq!(first.as_bytes()[23], b'4');
     }
 
     #[test]
