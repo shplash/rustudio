@@ -84,6 +84,54 @@ impl InboundCommandQueue {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceReplyStatus {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceReply {
+    pub delegation_id: String,
+    pub status: VoiceReplyStatus,
+    pub text: String,
+}
+
+#[derive(Default)]
+struct ReplyState {
+    pending: VecDeque<VoiceReply>,
+}
+
+/// Agent-to-GPT-Live result channel. The Live transport drains this queue and
+/// sends each item as session.commentary.append for its matching delegation.
+#[derive(Clone, Default)]
+pub struct OutboundReplyQueue {
+    state: Arc<Mutex<ReplyState>>,
+}
+
+impl OutboundReplyQueue {
+    pub fn push(&self, reply: VoiceReply) -> Result<(), String> {
+        if reply.delegation_id.trim().is_empty() || reply.text.trim().is_empty() {
+            return Err("Voice reply is missing its delegation ID or text.".into());
+        }
+        let mut state = self.state.lock().map_err(|_| "Voice reply queue is unavailable.".to_string())?;
+        if state.pending.len() >= 64 {
+            return Err("Voice reply queue is full.".into());
+        }
+        state.pending.push_back(reply);
+        Ok(())
+    }
+
+    pub fn pop_front(&self) -> Option<VoiceReply> {
+        self.state.lock().ok()?.pending.pop_front()
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.state.lock().map(|state| state.pending.len()).unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +191,27 @@ mod tests {
         }
         assert!(queue.enqueue(command("overflow", "extra task")).is_err());
         assert_eq!(queue.pending_len(), MAX_PENDING_COMMANDS);
+    }
+
+    #[test]
+    fn outbound_replies_preserve_delegation_order_and_status() {
+        let queue = OutboundReplyQueue::default();
+        queue.push(VoiceReply {
+            delegation_id: "delegation-1".into(),
+            status: VoiceReplyStatus::Completed,
+            text: "The edit is complete.".into(),
+        }).unwrap();
+        queue.push(VoiceReply {
+            delegation_id: "delegation-2".into(),
+            status: VoiceReplyStatus::Cancelled,
+            text: "The task was cancelled.".into(),
+        }).unwrap();
+
+        assert_eq!(queue.pop_front().unwrap().delegation_id, "delegation-1");
+        let second = queue.pop_front().unwrap();
+        assert_eq!(second.status, VoiceReplyStatus::Cancelled);
+        assert_eq!(second.text, "The task was cancelled.");
+        assert_eq!(queue.pending_len(), 0);
     }
 
     #[test]
