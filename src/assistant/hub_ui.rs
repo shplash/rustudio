@@ -871,6 +871,9 @@ impl Editor {
                     });
                 }
 
+                egui::CollapsingHeader::new("Custom headers")
+                    .default_open(false)
+                    .show(ui, |ui| {
                 // Custom headers editor
                 ui.add_space(8.0);
                 ui.label(RichText::new("Custom Headers").size(12.0).strong().color(theme::text()));
@@ -925,6 +928,8 @@ impl Editor {
                     }
                 });
 
+                    });
+
                 // Model discovery & Manual model entry
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -941,6 +946,9 @@ impl Editor {
                 }
 
                 ui.add_space(6.0);
+                egui::CollapsingHeader::new("Add or edit a model")
+                    .default_open(false)
+                    .show(ui, |ui| {
                 ui.label(RichText::new("Manual Model Entry").size(11.5).strong().color(theme::text_dim()));
                 ui.horizontal_wrapped(|ui| {
                     let half = ((field_w - 8.0) * 0.5).max(70.0);
@@ -1014,6 +1022,11 @@ impl Editor {
                     }
                 });
 
+                    });
+
+                egui::CollapsingHeader::new(format!("Configured models ({})", p.models.len()))
+                    .default_open(false)
+                    .show(ui, |ui| {
                 // Existing models on this provider
                 let mut rm_model_idx: Option<usize> = None;
                 let active_pid_now = self.assistant.byok.effective_active_provider_id().map(str::to_string);
@@ -1058,6 +1071,7 @@ impl Editor {
                     p.models.remove(mi);
                     changed = true;
                 }
+                    });
             });
 
             if delete_provider_now {
