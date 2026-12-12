@@ -78,14 +78,17 @@ private final class RustudioMcpBackgroundKeepAlive: NSObject, CLLocationManagerD
     }
 
     private func requestOrPrepareAuthorization() {
-        guard CLLocationManager.locationServicesEnabled() else {
-            NSLog("[RustudioMCPKeepAlive] Location Services are disabled")
-            return
-        }
+        // Request app-level authorization even if the device-wide Location
+        // Services switch is currently off. The old early return prevented
+        // iOS from presenting the permission flow at all in that state.
         switch locationManager.authorizationStatus {
         case .notDetermined:
             locationManager.requestWhenInUseAuthorization()
         case .authorizedWhenInUse, .authorizedAlways:
+            guard CLLocationManager.locationServicesEnabled() else {
+                NSLog("[RustudioMCPKeepAlive] Location Services are disabled")
+                return
+            }
             prepareServiceSession()
             if hasConnectedClient { startBackgroundLocation() }
         case .denied, .restricted:
