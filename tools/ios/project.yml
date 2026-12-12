@@ -41,8 +41,6 @@ targets:
           - "-lrustudio_ios"
           - "-lc++"
           - "-lz"
-          - "-weak_framework"
-          - "ScreenCaptureKit"
     dependencies:
       - sdk: AVFoundation.framework
       - sdk: AudioToolbox.framework

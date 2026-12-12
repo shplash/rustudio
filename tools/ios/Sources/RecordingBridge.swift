@@ -24,8 +24,6 @@
 //
 
 import Foundation
-import ScreenCaptureKit
-import UIKit
 
 let kRecordingOK: Int32 = 0
 let kRecordingUnsupported: Int32 = 1 // iOS below 27
@@ -33,6 +31,13 @@ let kRecordingBusy: Int32 = 2 // picking, starting, recording or stopping
 let kRecordingNoStorage: Int32 = 3 // less free space than a recording needs
 let kRecordingNotRecording: Int32 = 4 // stop with nothing recording
 let kRecordingUnavailable: Int32 = 5 // screen recording not allowed here
+
+// ScreenCaptureKit first ships on iOS 27, and Xcode 26.6's iPhoneOS 26.5 SDK has
+// no such module, so the recorder is compiled only where the SDK provides it.
+// The C entry points exist either way, so Rust links and the app still builds.
+#if canImport(ScreenCaptureKit)
+import ScreenCaptureKit
+import UIKit
 
 @available(iOS 27.0, *)
 final class RustudioRecordingBridge: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {
@@ -407,3 +412,25 @@ public func rustudio_ios_recording_status() -> UnsafeMutablePointer<CChar>? {
     guard #available(iOS 27.0, *) else { return strdup("{\"state\":\"unsupported\"}") }
     return strdup(RustudioRecordingBridge.shared.statusJSON())
 }
+
+
+#else
+
+// Built with an SDK older than iOS 27, so ScreenCaptureKit is absent and the
+// recorder cannot be compiled in. These still link, and report "unsupported".
+
+@_cdecl("rustudio_ios_recording_start")
+public func rustudio_ios_recording_start() -> Int32 {
+    kRecordingUnsupported
+}
+
+@_cdecl("rustudio_ios_recording_stop")
+public func rustudio_ios_recording_stop() -> Int32 {
+    kRecordingUnsupported
+}
+
+@_cdecl("rustudio_ios_recording_status")
+public func rustudio_ios_recording_status() -> UnsafeMutablePointer<CChar>? {
+    strdup("{\"state\":\"unsupported\"}")
+}
+#endif

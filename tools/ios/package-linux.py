@@ -115,9 +115,13 @@ def link(app, sdk_version, bridges):
         main,
         *bridges,
         OUT / "cargo/aarch64-apple-ios/release/librustudio_ios.a",
-        # Weak, so the app still launches on iOS 15-26, where ScreenCaptureKit lacks these symbols.
-        "-weak_framework",
-        "ScreenCaptureKit",
+        # Weak, so the app still launches on iOS 15-26. An older SDK
+        # (iPhoneOS 26.5, as CI has) ships no such framework to link against.
+        *(
+            ("-weak_framework", "ScreenCaptureKit")
+            if (SDK / "System/Library/Frameworks/ScreenCaptureKit.framework").exists()
+            else ()
+        ),
         *(arg for name in frameworks for arg in ("-framework", name)),
         "-lSystem",
         "-lobjc",

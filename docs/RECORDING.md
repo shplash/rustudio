@@ -44,6 +44,24 @@ ScreenCaptureKit, not ReplayKit.
   `audio`) so a stream survives backgrounding. Rustudio stops recording when the
   app enters the background instead, so it needs neither.
 
+## Build requirement: an SDK with ScreenCaptureKit
+
+ScreenCaptureKit is absent from older SDKs rather than merely unavailable, so
+`import ScreenCaptureKit` fails to resolve there. The first CI run of this branch
+failed exactly so: GitHub's `macos-latest` runner builds with **Xcode 26.6 and
+iPhoneOS 26.5**, and reported
+`RecordingBridge.swift:27:8: error: Unable to resolve module dependency:
+'ScreenCaptureKit'`.
+
+The recorder is therefore wrapped in `#if canImport(ScreenCaptureKit)`. Where the
+module is missing, the three C entry points still exist and return
+"unsupported" (code 1), so the app builds on every SDK and the recorder compiles
+in only when the SDK provides it. `package-linux.py` passes `-weak_framework
+ScreenCaptureKit` only when that framework is in the SDK, and `project.yml`
+leaves the framework to Swift's autolink. Building the recorder itself needs a
+machine with the iOS 27 SDK (`tools/ios/bundle-linux.sh` against x86sim's SDK, or
+Xcode 27); CI's Xcode 26.6 can only build the app without it.
+
 ## Flow
 
 1. `SCContentSharingPicker.shared.presentForCurrentApplication()` shows
