@@ -1585,6 +1585,29 @@ impl Editor {
         let mut toggle_auto: Option<bool> = None;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Overflow menu button (⋯)
+            #[cfg(target_os = "ios")]
+            {
+                let voice_active = self.assistant_voice_mode_active();
+                let voice_icon = if voice_active { "microphone-off" } else { "microphone" };
+                let voice_color = if voice_active { OK_GREEN } else { text_muted() };
+                let voice_resp = icon_btn(
+                    ui,
+                    voice_icon,
+                    16.0,
+                    26.0,
+                    voice_color,
+                    if voice_active { "Stop Voice Mode" } else { "Start Voice Mode" },
+                );
+                if voice_resp.clicked() {
+                    if voice_active {
+                        self.assistant_stop_voice_mode();
+                        self.assistant.voice_mode_open = true;
+                    } else if let Err(error) = self.assistant_start_voice_mode() {
+                        self.assistant.last_error = Some(error);
+                    }
+                }
+            }
+
             let more_resp = icon_btn(ui, "dots", 16.0, 26.0, text_muted(), "Assistant options");
             if more_resp.clicked() {
                 self.assistant.refresh_quota();
@@ -2813,6 +2836,62 @@ impl Editor {
                 ContextPopupAction::CompactNow => self.assistant_trigger_manual_compact(None),
                 ContextPopupAction::RevertCompact => self.assistant_revert_last_compact(),
                 ContextPopupAction::None => {}
+            }
+        }
+
+        #[cfg(target_os = "ios")]
+        if self.assistant.voice_mode_open {
+            let snapshot = self.assistant_voice_mode_snapshot();
+            let mut open = self.assistant.voice_mode_open;
+            let mut stop_requested = false;
+            egui::Window::new("Voice Mode")
+                .default_width(340.0)
+                .resizable(true)
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label(RichText::new("GPT-Live voice conversation").strong());
+                    if let Some(snapshot) = &snapshot {
+                        match &snapshot.status {
+                            super::voice::VoiceSessionStatus::Connecting => {
+                                ui.label("Connecting to GPT-Live…");
+                            }
+                            super::voice::VoiceSessionStatus::Listening { session_id } => {
+                                ui.colored_label(OK_GREEN, "Listening and speaking");
+                                ui.label(RichText::new(format!("Session: {session_id}")).small().color(text_muted()));
+                            }
+                            super::voice::VoiceSessionStatus::Closing => {
+                                ui.label("Closing session and finalizing usage…");
+                            }
+                            super::voice::VoiceSessionStatus::Closed => {
+                                ui.label("Voice session closed.");
+                            }
+                            super::voice::VoiceSessionStatus::Failed(error) => {
+                                ui.colored_label(theme::error(), error);
+                            }
+                        }
+                        if !snapshot.user_transcript.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("You").strong().size(11.0));
+                            ui.add(egui::Label::new(&snapshot.user_transcript).wrap());
+                        }
+                        if !snapshot.assistant_transcript.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("GPT-Live").strong().size(11.0));
+                            ui.add(egui::Label::new(&snapshot.assistant_transcript).wrap());
+                        }
+                    } else {
+                        ui.label("Starting the voice session…");
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Xingchi GPT-6.1 Sol continues to run Studio tools and approvals. Voice interruptions never cancel an active Roblox task.").small().color(text_muted()));
+                    ui.label(RichText::new("GPT-Live voice usage is billed separately through your OpenAI API key.").small().color(text_muted()));
+                    if ui.button("Stop Voice Mode").clicked() {
+                        stop_requested = true;
+                    }
+                });
+            self.assistant.voice_mode_open = open;
+            if stop_requested || !open {
+                self.assistant_stop_voice_mode();
             }
         }
     }
