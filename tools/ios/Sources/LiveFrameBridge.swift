@@ -15,6 +15,10 @@
 //  `SCStream.addStreamOutput(_:type:sampleHandlerQueue:)` (iOS 27.0+).
 //  `SCScreenshotManager` is listed for macOS 14.0 and Mac Catalyst 18.2 and not
 //  for iOS, so a frame comes from a running stream, not a one-shot call.
+//  `SCStreamConfiguration.capturesAudio`, `width` and `height` are iOS 27.0+,
+//  but `minimumFrameInterval` and `captureResolution` are macOS and Mac
+//  Catalyst only (the first build of this file failed on the former), so the
+//  rate and size stay the system's defaults.
 //
 //  The picker is the in-app one, as RecordingBridge.swift uses: iOS limits it
 //  to windows and layers this app owns, so a frame shows the live Rustudio
@@ -60,12 +64,9 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
     }
 
     // At most 1280 wide, the cap shot_result applies, so a frame reads without
-    // filling a tool result. JPEG, because frames are taken again and again.
+    // filling a tool result. JPEG, because frames are asked for again and again.
     private static let maximumWidth = 1280
     private static let jpegQuality: CGFloat = 0.7
-    // ScreenCaptureKit sends a frame only when the screen changes; 10 a second
-    // is enough to watch with, and cheaper than the display's own rate.
-    private static let minimumFrameInterval = CMTime(value: 1, timescale: 10)
 
     // Every state change happens on this queue: the picker's callbacks and
     // Rust's calls hop onto it.
@@ -76,7 +77,10 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
 
     private var state: State = .idle
     private var stream: SCStream?
-    private var latest: Data?
+    // The last complete frame, kept as its sample buffer: nothing is encoded
+    // until a tool asks for it, so no JPEG per frame is made. ScreenCaptureKit
+    // sends a frame when the screen changes, and a still screen keeps this one.
+    private var latestBuffer: CMSampleBuffer?
     private var latestSize: (width: Int, height: Int)?
     private var latestAt: Date?
     private var frames: UInt64 = 0
@@ -146,25 +150,27 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
         queue.sync { () -> String in statusLocked() }
     }
 
-    /// The latest frame with its JPEG, or the status alone when no frame has
-    /// arrived. Nothing here is cached from an earlier run: the stream drops
-    /// its frame when it stops.
+    /// The latest frame as a JPEG, or the status alone when no frame has
+    /// arrived. Nothing is cached from an earlier run: the stream drops its
+    /// frame when it stops. The JPEG is made here, when asked, rather than for
+    /// every frame the stream delivers.
     func frameJSON() -> String {
         queue.sync { () -> String in
-            guard let image = latest, let size = latestSize, let at = latestAt else {
+            guard let buffer = latestBuffer, let at = latestAt else {
                 return statusLocked()
             }
-            var info: [String: Any] = [
-                "state": state.rawValue,
-                "image": image.base64EncodedString(),
-                "mimeType": "image/jpeg",
-                "bytes": image.count,
-                "frames": NSNumber(value: frames),
-                "ageMs": Int(Date().timeIntervalSince(at) * 1000),
-                "width": size.width,
-                "height": size.height,
-            ]
-            if let error = lastError { info["error"] = error }
+            guard let pixels = CMSampleBufferGetImageBuffer(buffer), let frame = jpeg(from: pixels) else {
+                var info = statusObject()
+                info["error"] = "The last frame didn't make a JPEG"
+                return json(info)
+            }
+            var info = statusObject()
+            info["image"] = frame.data.base64EncodedString()
+            info["mimeType"] = "image/jpeg"
+            info["bytes"] = frame.data.count
+            info["ageMs"] = Int(Date().timeIntervalSince(at) * 1000)
+            info["width"] = frame.width
+            info["height"] = frame.height
             return json(info)
         }
     }
@@ -215,7 +221,10 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
         state = .starting
         let config = SCStreamConfiguration()
         config.capturesAudio = false // frames only: no microphone, no app audio
-        config.minimumFrameInterval = RustudioLiveScreenBridge.minimumFrameInterval
+        // `minimumFrameInterval` and `captureResolution` are macOS and Mac
+        // Catalyst only (Apple's pages list no iOS), so the rate and size stay
+        // the system's defaults, and a frame is JPEG'd only when one is asked
+        // for.
         let newStream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: frameQueue)
@@ -249,14 +258,15 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
             let statusRaw = first[.status] as? Int,
             let status = SCFrameStatus(rawValue: statusRaw),
             status == .complete,
-            let pixels = CMSampleBufferGetImageBuffer(sampleBuffer),
-            let frame = jpeg(from: pixels)
+            let pixels = CMSampleBufferGetImageBuffer(sampleBuffer)
         else { return }
+        let size = (width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
         queue.async {
             guard self.state == .starting || self.state == .streaming else { return }
             self.state = .streaming
-            self.latest = frame.data
-            self.latestSize = (width: frame.width, height: frame.height)
+            // Only the latest frame is kept: the one before it is released here.
+            self.latestBuffer = sampleBuffer
+            self.latestSize = size
             self.latestAt = Date()
             self.frames += 1
         }
@@ -319,6 +329,11 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
     // MARK: - Helpers (queue only)
 
     private func statusLocked() -> String {
+        json(statusObject())
+    }
+
+    /// The stream's state as JSON: no image, so asking for it is cheap.
+    private func statusObject() -> [String: Any] {
         var info: [String: Any] = ["state": state.rawValue, "frames": NSNumber(value: frames)]
         if let size = latestSize {
             info["width"] = size.width
@@ -328,7 +343,7 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
             info["ageMs"] = Int(Date().timeIntervalSince(at) * 1000)
         }
         if let error = lastError { info["error"] = error }
-        return json(info)
+        return info
     }
 
     private func json(_ info: [String: Any]) -> String {
@@ -341,7 +356,7 @@ final class RustudioLiveScreenBridge: NSObject, SCStreamOutput, SCStreamDelegate
     }
 
     private func clearFrame() {
-        latest = nil
+        latestBuffer = nil
         latestSize = nil
         latestAt = nil
     }

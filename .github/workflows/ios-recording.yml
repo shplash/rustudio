@@ -64,6 +64,9 @@ jobs:
         env:
           IOS_BUILD_NUMBER: ${{ github.run_number }}
         run: |
+          # Without pipefail the pipe to tee hides a failed build: the next step
+          # would report a missing IPA instead of the compiler's error.
+          set -o pipefail
           chmod +x tools/ios/bundle.sh
           tools/ios/bundle.sh 2>&1 | tee /tmp/ios-build.log
 

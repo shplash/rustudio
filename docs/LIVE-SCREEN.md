@@ -9,16 +9,15 @@ and `src/mcp/exec.rs`. The recording recorder it sits beside is in
 
 ## Status: implemented, not compiled or run
 
-- **Not compiled:** `LiveFrameBridge.swift` is new, and nothing has built it yet.
-  The nearby `RecordingBridge.swift` did compile against the iPhoneOS 27.2 SDK in
-  the `xcode-27` workflow (job `150638271892` on `d1527f1`: the IPA links
-  `ScreenCaptureKit`, `minos 15.0`, `sdk 27.2`), and this file uses the same
-  imports, the same picker flow and the same `#if canImport(ScreenCaptureKit)`
-  shape. That is the only reason to expect it to compile: it is not proof.
-  That job's step then failed on its **own** check, which read `otool -l` where
-  the platform prints by number (`platform 2`); the check now reads `otool -lv`
-  and asserts this file's symbols too, so its next run says whether this file
-  compiled.
+- **Not compiled yet, and one build failed.** The first run with this file (job
+  `150658158815` on `dd008ad`) built no IPA, so `xcodebuild` stopped, but that
+  job's pipe to `tee` hid the compiler's message and the next step only said
+  the IPA was missing. The file set
+  `SCStreamConfiguration.minimumFrameInterval`, which Apple lists for macOS and
+  Mac Catalyst and **not** for iOS; it was the only macOS-only API in the file,
+  and it is gone. Frames are kept as sample buffers and JPEG'd when asked. The
+  build step now uses `set -o pipefail`, so the next run reports the compiler's
+  own error if anything else in the file is wrong.
 - **Not run:** no frame has been captured on a phone. Everything below about
   behaviour at runtime is Apple's documented behaviour, not a measurement, and
   it says so where it matters.
@@ -61,16 +60,19 @@ This is the boundary that matters most, so it is stated plainly:
    system picker on the main queue. **The person's choice is the permission**;
    nothing is captured before it, and no permission UI is bypassed.
 2. `contentSharingPicker(_:didUpdateWith:for:)` hands back an `SCContentFilter`.
-3. `SCStream(filter:configuration:delegate:)` with `capturesAudio = false` and
-   `minimumFrameInterval` 10 a second, plus
+3. `SCStream(filter:configuration:delegate:)` with `capturesAudio = false`, plus
    `try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue:)`, then
-   `startCapture`.
-4. Each complete frame becomes a JPEG (at most 1280 wide, quality 0.7 — the cap
-   `screenshot` applies, so a frame reads without filling a tool result). The
-   latest one is kept with its size and the time it arrived.
+   `startCapture`. `minimumFrameInterval` and `captureResolution` are **macOS
+   and Mac Catalyst only** — Apple's pages list no iOS for them — so the rate
+   and size stay the system's defaults.
+4. Each complete frame is kept as its **sample buffer**, not as an image: only
+   the latest one is held (the one before is released), so a stream at the
+   display's rate costs no JPEG work. `screen_capture` makes the JPEG when it
+   is asked (at most 1280 wide, quality 0.7 — the cap `screenshot` applies),
+   and its size and age come with it.
 5. `screen_capture` returns it as an MCP **image content item** (base64 JPEG)
    plus a text item with the size and age. `screen_capture_status` returns the
-   state without the image.
+   state without the image and without encoding anything.
 
 The base64 is made in Swift and travels as a `strdup`'d JSON string freed by
 `rustudio_ios_free_str`, so there is one ownership rule, the same one the rest
@@ -130,8 +132,11 @@ microphone key, no `UIBackgroundModes`.
 Verified against Apple's documentation (2026): the iOS 27.0 availability of
 `SCContentSharingPicker`, `SCStreamOutput`, `SCStreamOutputType.screen`,
 `SCStreamFrameInfo`, `SCFrameStatus` and `addStreamOutput`; that
-`SCScreenshotManager` is macOS 14.0 / Mac Catalyst 18.2 and **not** iOS; and the
-iOS guide's split between `present()` for full-display capture and
+`SCStreamConfiguration.capturesAudio`, `width` and `height` are iOS 27.0; that
+its `minimumFrameInterval` (Catalyst 18.2, macOS 12.3) and `captureResolution`
+(Catalyst 18.2, macOS 14.0) are **not** iOS; that `SCScreenshotManager` is
+macOS 14.0 / Mac Catalyst 18.2 and **not** iOS; and the iOS guide's split
+between `present()` for full-display capture and
 `presentForCurrentApplication()` for in-app capture.
 
 Verified by CI, for the recorder beside it and not for this file: the iPhoneOS
