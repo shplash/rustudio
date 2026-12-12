@@ -54,6 +54,8 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Rustudio uses the microphone for GPT-Live Voice Mode so you can speak to the Studio Assistant.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Rustudio uses the local network for Rojo/Argon File Sync and local development relays.</string>
 	<key>NSAppTransportSecurity</key>
