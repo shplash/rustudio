@@ -8,17 +8,19 @@ suspend hook, the background pump), `src/mcp/mod.rs` (`Editor::mcp_tick`,
 `tools/ios/Info.plist` (the background mode). Live screen frames are in
 [LIVE-SCREEN.md](LIVE-SCREEN.md).
 
-## Status: source only, neither compiled nor run
+## Status: compiled in CI, not run
 
-- **Not compiled.** Every change described here is uncommitted in the working
-  tree. The `xcode-27` workflow builds a pushed commit only, and this work may
-  not be pushed, so no iOS build has seen it; there is no shell here, so
-  `cargo check` and `cargo test` have not run either. The last green iOS build
-  of this area is job `150669218790` on `0b4a238` (see LIVE-SCREEN.md), which
-  predates all of it.
+- **Compiled.** Job `150738302440` on `1f59390` (Xcode 27.2, iPhoneOS 27.2
+  SDK) built the IPA with `mcp_suspend`, the gate, the pump and `wake`, and
+  its check read back `ScreenCaptureKit (…, weak)`, the live bridge's symbols
+  and four C entry points, `platform IOS`, `minos 15.0`, `sdk 27.x` and the
+  built plist's `screen-capture` mode.
 - **Not run on a phone.** No suspend, no resume, no background call and no
   picker has been observed. Everything below is read from the source or from
   Apple's documentation, and says which.
+- **Not compiled yet.** The test modules (`tools.rs`'s allowlist test) and the
+  desktop, Android and Web arms are built by `ci.yml`, which runs for pull
+  requests and `main` pushes, not for this branch.
 
 ## The path of a call
 
@@ -256,7 +258,10 @@ refusing.
   (`SCScreenshotManager`, `minimumFrameInterval`, `captureResolution`), and
   the `screen-capture` background mode (Apple's "Capturing screen content on
   iOS" sample).
-- **Not verified:** any runtime behaviour, the iOS build of this change, the
-  Rust tests, all of Part D, the battery cost of the idle background poll,
-  and whether iOS keeps a display-capture process alive as documented on the
-  iPhone 15 Pro with iOS 27.0.1.
+- **By CI:** job `150738302440` on `1f59390` built the IPA with these
+  changes and checked the dependency, the live bridge, its entry points and
+  the background mode in the built plist.
+- **Not verified:** any runtime behaviour, the test modules and the
+  desktop/Android/Web arms (they await `ci.yml`), all of Part D, the battery
+  cost of the idle background poll, and whether iOS keeps a display-capture
+  process alive as documented on the iPhone 15 Pro with iOS 27.0.1.

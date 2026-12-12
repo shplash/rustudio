@@ -8,21 +8,20 @@ and `src/mcp/exec.rs`. The recording recorder it sits beside is in
 [RECORDING.md](RECORDING.md); MCP while Rustudio is in the background is in
 [MCP-BACKGROUND.md](MCP-BACKGROUND.md).
 
-## Status: the session change is neither compiled nor run
+## Status: compiled in CI, not run on a device
 
-- **Compiled once.** Job `150669218790` on `0b4a238` (Xcode 27.2, iPhoneOS
-  27.2 SDK) built `rustudio-0.11.0-ios.ipa`, and its check read back
-  `ScreenCaptureKit (…, weak)`, `RustudioLiveScreenBridge symbols: 8`, the four
-  `_rustudio_ios_live_*` entry points, `platform IOS`, `minos 15.0` and
-  `sdk 27.2`. The same job compiled the Rust iOS static library, so
-  `ios_ffi.rs` and the iOS arm of the MCP tools built too.
-- **Everything since that job is uncommitted.** The capture session, the scope,
-  the background handling and the suspended MCP pump (`src/native_loop.rs`,
-  `src/app.rs`, `src/mcp/mod.rs`, `src/mcp/native_relay.rs`,
-  `src/mcp/server.rs`, `tools/ios/Info.plist`) are in the working tree only:
-  the `xcode-27` workflow builds a pushed commit, and this work may not be
-  pushed. There is no shell here either, so no `cargo check`, `cargo test` or
-  `xcodebuild` has seen it.
+- **Compiled.** Job `150738302440` on `1f59390` (Xcode 27.2, iPhoneOS 27.2
+  SDK) built the IPA with the capture session, the scope, the background
+  handling and the suspended MCP pump, and its check read back
+  `ScreenCaptureKit (…, weak)`, `RustudioLiveScreenBridge symbols`, the four
+  `_rustudio_ios_live_*` entry points, `platform IOS`, `minos 15.0`,
+  `sdk 27.x`, and the built plist's `screen-capture` background mode. The
+  same job compiled the Rust iOS static library, so `ios_ffi.rs`,
+  `native_loop.rs`'s wake, `mcp/mod.rs`'s gate and suspend, and the iOS arms
+  of the MCP tools built too.
+- **Compiled before it.** Job `150669218790` on `0b4a238` built the first
+  frame bridge (no session, no scope), and its check read back the same
+  bridge class and entry points.
 - **One build before those failed.** Job `150658158815` on `dd008ad` built no
   IPA: the file set `SCStreamConfiguration.minimumFrameInterval`, which Apple
   lists for macOS and Mac Catalyst and **not** for iOS, and that job's pipe to
@@ -33,10 +32,11 @@ and `src/mcp/exec.rs`. The recording recorder it sits beside is in
   been observed. Everything below about behaviour at runtime is Apple's
   documented behaviour or read from the source, not a measurement, and it says
   so where it matters.
-- **Not compiled here:** the desktop, Android and Web arms of the tools (the
-  refusal arm, the tool list filtering and the test) are built by `ci.yml`,
-  which runs for pull requests and `main` pushes, not for this branch. That is
-  the next check to run.
+- **Not compiled yet:** the test modules (`native_loop`'s `redraw_asked`
+  tests, `tools.rs`'s allowlist test, `ios_ffi`'s error tests) and the
+  desktop, Android and Web arms of the tools are built by `ci.yml`, which
+  runs for pull requests and `main` pushes, not for this branch. That is the
+  next check to run.
 
 ## The API, and why it is a stream
 
@@ -240,16 +240,20 @@ macOS 14.0 / Mac Catalyst 18.2 and **not** iOS; the iOS guide's split between
 in-app capture; and the sample's `screen-capture` background mode for a
 full-display stream.
 
-Verified by CI: the file compiled on `0b4a238` against the iPhoneOS 27.2 SDK,
-linked `ScreenCaptureKit` weakly and carried its class and all four C entry
-points into the IPA.
+Verified by CI: job `150738302440` on `1f59390` compiled the file against
+the iPhoneOS 27.2 SDK with the session, scope and background code, linked
+`ScreenCaptureKit` weakly, carried its class and all four C entry points
+into the IPA, and read the `screen-capture` background mode from the built
+plist. Job `150669218790` on `0b4a238` had built the first bridge the same
+way.
 
 Verified from the source: the repeated-picker cause and the fix (see "The
 capture session"), the state transitions, the frame rule, and the tool wiring.
 
 Not verified: any runtime behaviour — the picker, the first frame, the JPEG,
-the shape of a still screen, background survival, battery cost — and the build
-of every change since `0b4a238`. That needs the phone and a pushed commit.
+the shape of a still screen, background survival, battery cost — and the test
+modules and desktop, Android and Web arms that await `ci.yml`. That needs the
+phone and that run.
 
 ## Limitations
 
@@ -272,9 +276,10 @@ of every change since `0b4a238`. That needs the phone and a pushed commit.
 
 ## Still to do
 
-1. ~~Build the iOS app with the `xcode-27` workflow.~~ Done once: job
-   `150669218790` shows both bridges' symbols and the IPA; every change since
-   needs a push and a new job.
+1. ~~Build the iOS app with the `xcode-27` workflow.~~ Done: job
+   `150669218790` built the first bridge, and job `150738302440` built the
+   session, scope, background and pump code and checked the plist's
+   `screen-capture` mode.
 2. Install that IPA on the iPhone 15 Pro (iOS 27.0.1), call
    `screen_capture_start`, pick the window, then `screen_capture`, and confirm
    the image is the screen.
