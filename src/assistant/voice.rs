@@ -146,7 +146,7 @@ impl LiveTranscriptBuffer {
         let mut text = String::new();
         let mut consumed = self.last_consumed_ms;
         for fragment in &self.fragments {
-            if fragment.end_ms > offset_ms.saturating_add(500) {
+            if fragment.end_ms > offset_ms {
                 continue;
             }
             if fragment.start_ms >= self.last_consumed_ms {
@@ -238,6 +238,57 @@ impl InboundCommandQueue {
 
     pub fn pending_len(&self) -> usize {
         self.state.lock().map(|state| state.pending.len()).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DelegationRouteResult {
+    TranscriptBuffered,
+    CommandQueued { delegation_id: String },
+    Ignored,
+}
+
+/// Correlates GPT-Live transcript deltas with client-delegation offsets and
+/// forwards only finalized, matching utterances into Rustudio's thread queue.
+pub struct LiveClientDelegationRouter {
+    thread_id: String,
+    transcripts: LiveTranscriptBuffer,
+}
+
+impl LiveClientDelegationRouter {
+    pub fn new(thread_id: String) -> Result<Self, String> {
+        if thread_id.trim().is_empty() {
+            return Err("Voice session requires an active Rustudio conversation.".into());
+        }
+        Ok(Self { thread_id, transcripts: LiveTranscriptBuffer::default() })
+    }
+
+    pub fn handle(
+        &mut self,
+        event: LiveServerEvent,
+        queue: &InboundCommandQueue,
+    ) -> Result<DelegationRouteResult, String> {
+        match event {
+            LiveServerEvent::InputTranscriptDelta { start_ms, end_ms, delta } => {
+                self.transcripts.push(start_ms, end_ms, delta);
+                Ok(DelegationRouteResult::TranscriptBuffered)
+            }
+            LiveServerEvent::DelegationCreated { delegation_id, target, offset_ms } => {
+                if target != "client" {
+                    return Ok(DelegationRouteResult::Ignored);
+                }
+                let text = self.transcripts.take_for_delegation(offset_ms)
+                    .ok_or_else(|| "GPT-Live delegated without a matching user transcript.".to_string())?;
+                queue.enqueue(VoiceCommand {
+                    id: delegation_id.clone(),
+                    thread_id: self.thread_id.clone(),
+                    text,
+                    delegation_id: Some(delegation_id.clone()),
+                })?;
+                Ok(DelegationRouteResult::CommandQueued { delegation_id })
+            }
+            _ => Ok(DelegationRouteResult::Ignored),
+        }
     }
 }
 
@@ -391,6 +442,29 @@ mod tests {
         assert_eq!(buffer.take_for_delegation(1200).as_deref(), Some("Build a bridge in Roblox"));
         buffer.push(1500, 1800, "make it red".into());
         assert_eq!(buffer.take_for_delegation(1800).as_deref(), Some("make it red"));
+    }
+
+    #[test]
+    fn client_delegation_routes_only_matching_transcript_into_editor_queue() {
+        let queue = InboundCommandQueue::default();
+        let mut router = LiveClientDelegationRouter::new("thread-1".into()).unwrap();
+        router.handle(
+            LiveServerEvent::InputTranscriptDelta { start_ms: 100, end_ms: 500, delta: "Create a ".into() },
+            &queue,
+        ).unwrap();
+        router.handle(
+            LiveServerEvent::InputTranscriptDelta { start_ms: 500, end_ms: 900, delta: "new part".into() },
+            &queue,
+        ).unwrap();
+        let result = router.handle(
+            LiveServerEvent::DelegationCreated { delegation_id: "item_123".into(), target: "client".into(), offset_ms: 900 },
+            &queue,
+        ).unwrap();
+        assert_eq!(result, DelegationRouteResult::CommandQueued { delegation_id: "item_123".into() });
+        let command = queue.pop_front().unwrap();
+        assert_eq!(command.thread_id, "thread-1");
+        assert_eq!(command.text, "Create a new part");
+        assert_eq!(command.delegation_id.as_deref(), Some("item_123"));
     }
 
     #[test]
