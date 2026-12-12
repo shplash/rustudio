@@ -104,6 +104,20 @@ jobs:
           nm "$APP" | grep -q '_rustudio_ios_live_status'
           nm "$APP" | grep -q '_rustudio_ios_live_frame'
 
+          # iOS 27 refuses to launch an app built with its SDK that has no scene
+          # manifest. The manifest names `RustudioSceneDelegate`; the class is
+          # referenced only from Info.plist and `install()`, so check both that
+          # it is in the binary and that the manifest reached the IPA.
+          PLIST=$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist | plutil -p -)
+          echo "--- Scene manifest ---"
+          echo "$PLIST" | grep -A12 'UIApplicationSceneManifest' | head -n 14
+          echo "$PLIST" | grep -q 'UIApplicationSceneManifest'
+          echo "$PLIST" | grep -q 'RustudioSceneDelegate'
+          nm "$APP" | grep -q 'RustudioSceneDelegate'
+          # The vendored winit's scene observer, which places the window in the
+          # connected scene (without it the app runs with a black screen).
+          strings "$APP" | grep -q 'UISceneWillConnectNotification'
+
           # The SDK it was built against, and the deployment target it kept.
           # `otool -l` prints the platform by number, so `-v` is what names it.
           otool -lv "$APP" | grep -A6 'LC_BUILD_VERSION' | tee /tmp/build-version.txt

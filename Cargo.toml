@@ -214,6 +214,11 @@ rapier3d = { path = "vendor/rapier3d" }
 # from KeyEvent/MotionEvent meta_state, and map Ctrl+<key> control characters
 # back to logical letter keys so hardware-keyboard shortcuts (Ctrl+D/Z/C/V)
 # work on Android.
+# And (src/platform_impl/ios/{window,event_loop}.rs, marked rustudio): the
+# UIScene life cycle that iOS 27 requires and 0.30 lacks. The window joins the
+# connected UIWindowScene (sized to it) or waits for UISceneWillConnectNotification;
+# winit observes the scene rather than being its delegate, as its 0.31 migration
+# does (rust-windowing/winit#4888). See docs/IOS-SCENE.md.
 winit = { path = "vendor/winit" }
 
 # Fast rebuilds for test runs by agents and for local iteration: release

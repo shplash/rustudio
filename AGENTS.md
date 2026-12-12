@@ -60,6 +60,9 @@ The rest of `docs/`:
 - [docs/LIVE-SCREEN.md](docs/LIVE-SCREEN.md): live screen frames for the MCP
   tools (`tools/ios/Sources/LiveFrameBridge.swift`, ScreenCaptureKit): what a
   frame shows, what it doesn't, and what still needs a physical device.
+- [docs/IOS-SCENE.md](docs/IOS-SCENE.md): the UIScene life cycle iOS 27
+  requires (`tools/ios/Info.plist`, `SceneDelegate.swift`, the patched
+  `vendor/winit`), and the launch crash it fixes.
 - [docs/TEAMCREATE.md](docs/TEAMCREATE.md), [docs/AUTH.md](docs/AUTH.md):
   Team Create and sign-in.
 - `checks/parity/`: per-area notes and results comparing rustudio with Studio.

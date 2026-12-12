@@ -151,6 +151,8 @@ pub struct EventLoop<T: 'static> {
     _did_enter_background_observer: Retained<NSObject>,
     _will_terminate_observer: Retained<NSObject>,
     _did_receive_memory_warning_observer: Retained<NSObject>,
+    /// UIKit's scene life cycle (`UISceneWillConnectNotification`): rustudio.
+    _scene_will_connect_observer: Retained<NSObject>,
 }
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -256,6 +258,21 @@ impl<T: 'static> EventLoop<T> {
             },
         );
 
+        // UIScene life cycle (rustudio). An app built with the iOS 27 SDK must
+        // adopt scenes, or UIKit refuses to launch it; with the scene manifest
+        // in Info.plist, UIKit connects a window scene after launching, and
+        // only a window placed in that scene is shown. The window winit makes
+        // during launch has no scene yet, so `attach_pending_windows` hands it
+        // the one UIKit is connecting (see `WinitUIWindow::new`). Winit watches
+        // the notification instead of being the scene delegate, so the app
+        // keeps naming its own delegate in the manifest.
+        let scene_will_connect = objc2_foundation::NSString::from_str("UISceneWillConnectNotification");
+        let _scene_will_connect_observer = create_observer(&center, &scene_will_connect, move |n| {
+            if let Some(scene) = unsafe { n.object() } {
+                super::window::attach_pending_windows(&scene);
+            }
+        });
+
         Ok(EventLoop {
             mtm,
             sender,
@@ -268,6 +285,7 @@ impl<T: 'static> EventLoop<T> {
             _did_enter_background_observer,
             _will_terminate_observer,
             _did_receive_memory_warning_observer,
+            _scene_will_connect_observer,
         })
     }
 

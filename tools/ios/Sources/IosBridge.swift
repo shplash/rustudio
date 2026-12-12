@@ -62,7 +62,9 @@ private let rustudioUncaughtObjCExceptionHandler: @convention(c) (NSException) -
 
 /// Real `UIApplicationDelegate` instantiated by `UIApplicationMain` (wired via
 /// vendored `winit`). Handles cold- and warm-launch document opens from the iOS
-/// Files app, AirDrop, Discord, and the Share Sheet.
+/// Files app, AirDrop, Discord, and the Share Sheet. `RustudioSceneDelegate`
+/// (SceneDelegate.swift) takes the scene life cycle's opens; both go through
+/// `handleIncomingOpenURL`.
 @objc(RustudioAppDelegate)
 public final class RustudioAppDelegate: NSObject, UIApplicationDelegate {
     public override init() {
@@ -87,6 +89,14 @@ public final class RustudioAppDelegate: NSObject, UIApplicationDelegate {
         RustudioIosBridge.shared.clearLaunchURL()
         return RustudioIosBridge.shared.handleIncomingOpenURL(url)
     }
+}
+
+/// A document the scene life cycle opened (`SceneDelegate.swift`), cold or warm:
+/// the same path as the app delegate's open handler above, which stays private
+/// to this file.
+func rustudioHandleSceneOpenURL(_ url: URL) {
+    RustudioIosBridge.shared.clearLaunchURL()
+    _ = RustudioIosBridge.shared.handleIncomingOpenURL(url)
 }
 
 private final class RustudioIosTextPosition: UITextPosition {
@@ -624,9 +634,12 @@ private final class RustudioIosBridge: NSObject {
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func install() {
-        // Keep `RustudioAppDelegate` linked and registered with the ObjC runtime
-        // before `winit` calls `UIApplicationMain`.
+        // Keep `RustudioAppDelegate` and `RustudioSceneDelegate` linked and
+        // registered with the ObjC runtime before `winit` calls
+        // `UIApplicationMain`: UIKit finds the app delegate by name, and the
+        // scene delegate through Info.plist's `UISceneDelegateClassName`.
         _ = RustudioAppDelegate.self
+        _ = RustudioSceneDelegate.self
         installUncaughtExceptionHandlerIfNeeded()
         if Thread.isMainThread {
             let pad = UIDevice.current.userInterfaceIdiom == .pad
