@@ -7,20 +7,27 @@ of the live iPhone screen as an image** the AI can look at. The code is
 and `src/mcp/exec.rs`. The recording recorder it sits beside is in
 [RECORDING.md](RECORDING.md).
 
-## Status: implemented, not compiled or run
+## Status: compiled in CI, not run on a device
 
-- **Not compiled yet, and one build failed.** The first run with this file (job
-  `150658158815` on `dd008ad`) built no IPA, so `xcodebuild` stopped, but that
-  job's pipe to `tee` hid the compiler's message and the next step only said
-  the IPA was missing. The file set
-  `SCStreamConfiguration.minimumFrameInterval`, which Apple lists for macOS and
-  Mac Catalyst and **not** for iOS; it was the only macOS-only API in the file,
-  and it is gone. Frames are kept as sample buffers and JPEG'd when asked. The
-  build step now uses `set -o pipefail`, so the next run reports the compiler's
-  own error if anything else in the file is wrong.
+- **Compiled.** Job `150669218790` on `0b4a238` (Xcode 27.2, iPhoneOS 27.2 SDK)
+  built `rustudio-0.11.0-ios.ipa`, and its check read back
+  `ScreenCaptureKit (…, weak)`, `RustudioLiveScreenBridge symbols: 8`, the four
+  `_rustudio_ios_live_*` entry points, `platform IOS`, `minos 15.0` and
+  `sdk 27.2`. The same job compiled the Rust iOS static library, so
+  `ios_ffi.rs` and the iOS arm of the MCP tools built too.
+- **One build before it failed.** Job `150658158815` on `dd008ad` built no IPA:
+  the file set `SCStreamConfiguration.minimumFrameInterval`, which Apple lists
+  for macOS and Mac Catalyst and **not** for iOS, and that job's pipe to `tee`
+  hid the compiler's message. The line is gone (the frame is kept as a sample
+  buffer instead) and the build step now uses `set -o pipefail`, so a failed
+  build reports the compiler's own error.
 - **Not run:** no frame has been captured on a phone. Everything below about
   behaviour at runtime is Apple's documented behaviour, not a measurement, and
   it says so where it matters.
+- **Not compiled here:** the desktop, Android and Web arms of the tools (the
+  refusal arm, the tool list filtering and the test) are built by `ci.yml`,
+  which runs for pull requests and `main` pushes, not for this branch. That is
+  the next check to run.
 
 ## The API, and why it is a stream
 
@@ -139,13 +146,13 @@ macOS 14.0 / Mac Catalyst 18.2 and **not** iOS; and the iOS guide's split
 between `present()` for full-display capture and
 `presentForCurrentApplication()` for in-app capture.
 
-Verified by CI, for the recorder beside it and not for this file: the iPhoneOS
-27.2 SDK has ScreenCaptureKit, and a Swift picker flow like this one compiles
-into an IPA that links it (`minos 15.0`, `sdk 27.2`).
+Verified by CI: this file compiles against the iPhoneOS 27.2 SDK, links
+`ScreenCaptureKit` weakly and carries its class and all four C entry points into
+the IPA.
 
-Not verified: whether this file compiles (no run has built it), and any runtime
-behaviour — the picker, the first frame, the JPEG, the shape of a still screen,
-or battery cost. That needs a build and then the phone.
+Not verified: any runtime behaviour — the picker, the first frame, the JPEG, the
+shape of a still screen, or battery cost. That needs the phone. The
+cross-platform Rust arms of the tools await `ci.yml`.
 
 ## Limitations
 
@@ -164,10 +171,13 @@ or battery cost. That needs a build and then the phone.
 
 ## Still to do
 
-1. Run the `xcode-27` workflow (`workflow_dispatch`; only the repository owner
-   can) and read its log — it must show both bridges' symbols.
-2. Install the IPA on the iPhone 15 Pro (iOS 27.0.1), call `screen_capture_start`,
-   pick the window, then `screen_capture`, and confirm the image is the screen.
-3. Only if a watching loop is wanted: Level 2, repeated observation (a frame
+1. ~~Build the iOS app with the `xcode-27` workflow.~~ Done: job
+   `150669218790` shows both bridges' symbols and the IPA.
+2. Install that IPA on the iPhone 15 Pro (iOS 27.0.1), call
+   `screen_capture_start`, pick the window, then `screen_capture`, and confirm
+   the image is the screen.
+3. Run `ci.yml` (a pull request or a `main` push) for the desktop, Android and
+   Web arms of the Rust tools.
+4. Only if a watching loop is wanted: Level 2, repeated observation (a frame
    every N seconds while Play runs), which needs a scheduler on top of these
    tools and nothing new below them.
