@@ -1,0 +1,154 @@
+# Rustudio iOS: native gameplay recording
+
+Implementation of native recording in `tools/ios/Sources/RecordingBridge.swift`.
+The source investigation that came first is in
+[RECORDING-INVESTIGATION.md](RECORDING-INVESTIGATION.md).
+
+## Status: implemented, not yet compiled or run
+
+Nothing here has been compiled, installed or recorded on a device. The build
+toolchain (Swift, the Darwin SDK, `xcrun`, `ld64.lld`) is not present in the
+environment where this was written and there is no shell there, so
+`tools/ios/bundle-linux.sh` was never run. Every claim below is either a
+statement about source or about Apple's published documentation, and each one
+says which.
+
+## The API, and why it is supported on the target device
+
+ScreenCaptureKit, not ReplayKit.
+
+- Apple's ScreenCaptureKit documentation lists the framework for **iOS 27.0**,
+  iPadOS 27.0, Mac Catalyst 18.2, macOS 12.3, tvOS 27.0 and visionOS 27.0, and
+  states: "ScreenCaptureKit replaces ReplayKit for screen streaming and
+  mirroring. A broadcast extension is no longer necessary."
+- `SCRecordingOutput`, `SCRecordingOutputConfiguration` and
+  `SCRecordingOutputDelegate` are listed for iOS 27.0, and the iPhoneOS 27.2 SDK
+  headers carry `API_AVAILABLE(ios(27.0), ...)` on them. So **iOS 27.0.1 on the
+  iPhone 15 Pro includes them**; the earlier report's doubt about 27.0 versus
+  27.2 was unfounded, because the introduction version is 27.0.
+- The iOS 27.2 SDK marks every ReplayKit capture entry point deprecated in
+  favour of ScreenCaptureKit (`RPScreenRecorder.h`, `ios(9.0, 27.0)`), so new
+  work on ReplayKit would ship deprecated.
+
+## Required configuration
+
+- **`NSScreenCaptureUsageDescription` in `tools/ios/Info.plist`.** Apple's
+  framework overview says to request screen recording permission before
+  capturing and to add this key "with a description of why your app requires
+  screen recording access". It was missing and has been added.
+- **No entitlement.** `com.apple.developer.persistent-content-capture` is for
+  VNC apps needing persistent background capture; not used here.
+- **No microphone key.** Microphone capture stays off, so
+  `NSMicrophoneUsageDescription` is not added.
+- **`UIBackgroundModes` not added.** Apple's sample uses `screen-capture` (and
+  `audio`) so a stream survives backgrounding. Rustudio stops recording when the
+  app enters the background instead, so it needs neither.
+
+## Flow
+
+1. `SCContentSharingPicker.shared.presentForCurrentApplication()` shows
+   **system** UI, limited to windows and layers this app owns.
+2. `contentSharingPicker(_:didUpdateWith:for:)` hands back an `SCContentFilter`.
+3. `SCStream(filter:configuration:delegate:)` with `capturesAudio = false`.
+4. `SCStream.addRecordingOutput(_:)` with an `SCRecordingOutput` whose
+   `outputURL` is `Documents/Recordings/<uuid>.mp4`, added **before**
+   `startCapture` as the header requires, so the first sample reaches the file.
+5. `stopCapture` ends capture; `recordingOutputDidFinishRecording(_:)` is when
+   the file is final, `recordingOutput(_:didFailWithError:)` is a failure.
+
+The file is checked for existence and a non-zero size before the state becomes
+`finished`, so a stop that wrote nothing reports a failure. Defaults come from
+`SCRecordingOutputConfiguration`: `AVVideoCodecTypeH264`, `AVFileTypeMPEG4`.
+
+## Decisions
+
+- **ScreenCaptureKit over ReplayKit**: not deprecated, and it writes the MP4
+  itself instead of needing an `AVAssetWriter` and `CMSampleBuffer` handling.
+- **Over direct GPU readback**: `read_frame` / `read_frame_async` in
+  `crates/rustudio-render/src/render.rs` copy each frame GPU to CPU (about 8 MB
+  at 1080p) and there is no encoder; `SCRecordingOutput` encodes in place.
+- **Whole app, not the viewport rect**: the picker exposes windows and layers of
+  this app; cropping to `viewport_rect` needs the filter's geometry mapped
+  through the view's scale, which is a separate piece of work.
+- **Documents/Recordings, not Caches**: `UIFileSharingEnabled` and
+  `LSSupportsOpeningDocumentsInPlace` are already `true` in
+  `tools/ios/Info.plist`, so the file appears in the Files app under Rustudio
+  without a new export path. Retention is manual: nothing is deleted, and a
+  failed recording removes only its own partial file.
+- **Weak link.** `-weak_framework ScreenCaptureKit` in `project.yml` and in
+  `ld64.lld`. `ld64.lld` supports the flag (LLVM `lld/MachO/Options.td`). Every
+  type used is iOS 27 and the deployment target is 15, so a strong link could
+  stop the app launching on iOS 15-26.
+- **`@available(iOS 27.0, *)` plus a runtime guard in each C entry point**, so
+  iOS 15-26 keeps working and `start` reports "unsupported" there.
+- **Serial queue owns all state**, so there is no lock and no state read across
+  threads. A 15 s timeout stops a stalled finalisation leaving the state stuck.
+
+## Audio
+
+None. `capturesAudio = false` and no stream output for audio or microphone is
+added, regardless of what the person picks in the system picker: the filter's
+`isMicrophoneEnabled` is not consulted.
+
+## Output and retrieval
+
+`Documents/Recordings/<uuid>.mp4`. The person opens Files, On My iPhone,
+Rustudio, Recordings, and can play, share or export it. A Rust caller can also
+read the state and file name through `recording_status`.
+
+## Files changed
+
+- `tools/ios/Sources/RecordingBridge.swift` (new): the recorder, the picker
+  observer and the three C entry points.
+- `tools/ios/Info.plist`: `NSScreenCaptureUsageDescription`.
+- `tools/ios/package-linux.py`: `SWIFT_SOURCES` now globs `Sources/*.swift`, so
+  a new file is compiled without editing the script; each file keeps its own
+  object and cache key; `link` takes the object list; `-weak_framework
+  ScreenCaptureKit`.
+- `tools/ios/project.yml`: `-weak_framework` `ScreenCaptureKit`.
+- `crates/rustudio-core/src/ios_ffi.rs`: declarations, `RecordingError` (codes
+  0-5 with the messages the editor shows) and `recording_start`,
+  `recording_stop`, `recording_status`. Gated by `#[cfg(target_os = "ios")]`
+  in `lib.rs:36`, so no other platform compiles it.
+
+`CaptureService` in Luau is untouched: `StartVideoCaptureAsync` still returns
+`NoDeviceSupport`, and `RobloxScript` is not granted to game scripts.
+
+## Commands, not run here
+
+```sh
+./tools/ios/bundle-linux.sh     # unsigned IPA, prints its SHA-256
+```
+
+## What was verified, and how
+
+Verified by reading Apple's documentation and the iPhoneOS 27.2 headers: the
+platform list, the "replaces ReplayKit" statement, the
+`NSScreenCaptureUsageDescription` requirement, and these Swift names:
+`SCContentSharingPicker.shared`, `add(_:)`, `isActive`,
+`presentForCurrentApplication()`, `contentSharingPicker(_:didUpdateWith:for:)`,
+`contentSharingPicker(_:didCancelFor:)`,
+`contentSharingPickerStartDidFailWithError(_:)`,
+`SCRecordingOutput(configuration:delegate:)`, `addRecordingOutput(_:)`,
+`recordedDuration`, `recordedFileSize`, `recordingOutputDidFinishRecording(_:)`.
+
+Not verified: anything requiring a compiler or a device. See the report in the
+chat for the exact list.
+
+## Limitations
+
+- iOS 27 and later only; the app itself still runs on iOS 15.
+- The person must confirm recording in system UI. It cannot be started silently
+  by an MCP tool.
+- The whole app is recorded, editor chrome included.
+- No audio.
+- Recording stops when the app enters the background.
+- The MP4 stays on the device; MCP would expose state and file name, not the file.
+
+## Still to do
+
+1. Build with `tools/ios/bundle-linux.sh` and fix what the compiler reports.
+2. Install on the iPhone 15 Pro (iOS 27.0.1), start a Play session, record,
+   stop, and confirm the MP4 plays.
+3. Only then add the MCP tools (`start_recording`, `stop_recording`,
+   `recording_status`, `get_recording`) and decide on artifact transfer.

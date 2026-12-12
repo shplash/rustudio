@@ -50,6 +50,13 @@ The rest of `docs/`:
   measured by playing real places.
 - [docs/UI-PARITY.md](docs/UI-PARITY.md), [docs/MATERIALS.md](docs/MATERIALS.md):
   matching Studio's editor UI and materials.
+- [docs/RECORDING-INVESTIGATION.md](docs/RECORDING-INVESTIGATION.md): why
+  CaptureService video returns NoDeviceSupport, and the proposed iOS
+  gameplay recording architecture (ReplayKit, MCP tools). Investigation only;
+  no recording code exists yet.
+- [docs/RECORDING.md](docs/RECORDING.md): the native iOS gameplay recorder
+  (`tools/ios/Sources/RecordingBridge.swift`, ScreenCaptureKit) and what still
+  needs a physical device.
 - [docs/TEAMCREATE.md](docs/TEAMCREATE.md), [docs/AUTH.md](docs/AUTH.md):
   Team Create and sign-in.
 - `checks/parity/`: per-area notes and results comparing rustudio with Studio.

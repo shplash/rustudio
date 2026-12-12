@@ -48,6 +48,16 @@ unsafe extern "C" {
     ) -> *mut c_char;
 
     fn rustudio_ios_alert(title: *const c_char, body: *const c_char);
+
+    /// ScreenCaptureKit gameplay recording (`RecordingBridge.swift`): 0 started,
+    /// 1 iOS below 27, 2 already recording, 3 too little free storage,
+    /// 4 stop requested while nothing is recording, 5 screen recording not
+    /// allowed on this device.
+    fn rustudio_ios_recording_start() -> i32;
+    fn rustudio_ios_recording_stop() -> i32;
+    /// The recording state as JSON: `state`, `id`, `file` (its name in the
+    /// app's Documents/Recordings folder), `bytes`, `error`, `stopReason`.
+    fn rustudio_ios_recording_status() -> *mut c_char;
     fn rustudio_ios_fallback_fonts() -> *mut c_char;
     fn rustudio_ios_is_ipad() -> bool;
     fn rustudio_ios_has_hardware_keyboard() -> bool;
@@ -176,6 +186,68 @@ pub fn alert(title: &str, body: &str) {
     unsafe { rustudio_ios_alert(t.as_ptr(), b.as_ptr()) };
 }
 
+/// Why a recording did not start or stop, as `RecordingBridge.swift` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingError {
+    /// iOS below 27, where ScreenCaptureKit's capture and recording output don't exist.
+    Unsupported,
+    /// A recording is already picking, starting, recording or stopping.
+    Busy,
+    /// Less free space than a recording needs.
+    NoStorage,
+    /// Stop was called while no recording was running.
+    NotRecording,
+    /// Screen recording is not allowed on this device.
+    Unavailable,
+    Other(i32),
+}
+
+impl RecordingError {
+    /// None when the call succeeded.
+    pub fn from_code(code: i32) -> Option<RecordingError> {
+        Some(match code {
+            0 => return None,
+            1 => RecordingError::Unsupported,
+            2 => RecordingError::Busy,
+            3 => RecordingError::NoStorage,
+            4 => RecordingError::NotRecording,
+            5 => RecordingError::Unavailable,
+            other => RecordingError::Other(other),
+        })
+    }
+
+    /// What the person is told, in the words the rest of the editor uses.
+    pub fn message(self) -> String {
+        match self {
+            RecordingError::Unsupported => {
+                "Recording needs iOS 27 or later (ScreenCaptureKit)".into()
+            }
+            RecordingError::Busy => "A recording is already in progress".into(),
+            RecordingError::NoStorage => "Not enough free storage to record".into(),
+            RecordingError::NotRecording => "No recording is running".into(),
+            RecordingError::Unavailable => {
+                "Screen recording is not allowed for Rustudio on this device".into()
+            }
+            RecordingError::Other(code) => format!("Recording failed ({code})"),
+        }
+    }
+}
+
+/// Asks the person (in system UI) to pick this app, then starts the recording.
+pub fn recording_start() -> Option<RecordingError> {
+    RecordingError::from_code(unsafe { rustudio_ios_recording_start() })
+}
+
+/// Stops the recording; the file is final when `recording_status` says `finished`.
+pub fn recording_stop() -> Option<RecordingError> {
+    RecordingError::from_code(unsafe { rustudio_ios_recording_stop() })
+}
+
+/// The recording state as JSON, or None when the bridge returned nothing.
+pub fn recording_status() -> Option<String> {
+    take_owned_string(unsafe { rustudio_ios_recording_status() })
+}
+
 pub fn fallback_font_files() -> Vec<String> {
     let Some(raw) = take_owned_string(unsafe { rustudio_ios_fallback_fonts() }) else {
         return Vec::new();
@@ -244,4 +316,56 @@ pub fn set_objc_exception_callback(
     cb: extern "C" fn(*const c_char, *const c_char, *const c_char),
 ) {
     unsafe { rustudio_ios_set_objc_exception_cb(Some(cb)) };
+}
+
+
+#[cfg(test)]
+mod recording_tests {
+    use super::RecordingError;
+
+    /// Every code `RecordingBridge.swift` returns maps to one error, and 0 is
+    /// the only success. Covers duplicate start (2) and stop while idle (4).
+    #[test]
+    fn codes_map_to_errors() {
+        assert_eq!(RecordingError::from_code(0), None);
+        assert_eq!(
+            RecordingError::from_code(1),
+            Some(RecordingError::Unsupported)
+        );
+        assert_eq!(RecordingError::from_code(2), Some(RecordingError::Busy));
+        assert_eq!(RecordingError::from_code(3), Some(RecordingError::NoStorage));
+        assert_eq!(
+            RecordingError::from_code(4),
+            Some(RecordingError::NotRecording)
+        );
+        assert_eq!(
+            RecordingError::from_code(5),
+            Some(RecordingError::Unavailable)
+        );
+        // A code the bridge doesn't define is still reported, not dropped.
+        assert_eq!(
+            RecordingError::from_code(-5803),
+            Some(RecordingError::Other(-5803))
+        );
+    }
+
+    /// Each error says something the person can act on, and none of them claims
+    /// a recording exists.
+    #[test]
+    fn messages_say_what_happened() {
+        for error in [
+            RecordingError::Unsupported,
+            RecordingError::Busy,
+            RecordingError::NoStorage,
+            RecordingError::NotRecording,
+            RecordingError::Unavailable,
+            RecordingError::Other(-5803),
+        ] {
+            let message = error.message();
+            assert!(!message.is_empty());
+            assert!(!message.to_lowercase().contains("recorded"));
+        }
+        assert!(RecordingError::Busy.message().contains("already"));
+        assert!(RecordingError::Other(-5803).message().contains("-5803"));
+    }
 }

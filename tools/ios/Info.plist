@@ -56,6 +56,8 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Rustudio uses the local network for Rojo/Argon File Sync and local development relays.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Rustudio records your gameplay to a video in the app when you ask it to.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
