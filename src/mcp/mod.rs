@@ -665,9 +665,8 @@ impl Mcp {
                 matches!(w.state(), web_transport::WebState::Connected) && !w.clients().is_empty()
             });
             rustudio_core::ios_ffi::set_mcp_background_keepalive(
-                self.settings.enabled
-                    && self.settings.background_keepalive
-                    && has_connected_mcp_client,
+                self.settings.enabled && self.settings.background_keepalive,
+                has_connected_mcp_client,
             );
         }
     }
