@@ -1119,7 +1119,7 @@ impl Editor {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Uses OpenAI's official open-source PKCE OAuth 2.0 flow with loopback callback validation, JWKS signature check, and Keychain/secret storage.")
+                RichText::new("Uses OpenAI's documented open-source ChatGPT plan flow: first-time dynamic agent registration during authorization, PKCE loopback callback, issued-client persistence, ID-token/JWKS validation, direct-use scope checks, and Keychain storage. Later sign-ins reuse the issued client ID and stable host ID.")
                     .size(11.5)
                     .color(theme::text_dim()),
             );
