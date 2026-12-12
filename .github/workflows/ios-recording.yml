@@ -1,0 +1,125 @@
+name: iOS IPA (ScreenCaptureKit recording)
+
+# Builds the iOS .ipa with the real ScreenCaptureKit recorder compiled in.
+#
+# The plain "iOS IPA" workflow stays on `macos-latest` (Xcode 26.6, iPhoneOS 26.5),
+# whose SDK has no ScreenCaptureKit, so that build carries the compatibility stub
+# from RecordingBridge.swift's `#if canImport(ScreenCaptureKit)` branch.
+#
+# `xcode-27` is GitHub's hosted arm64 image whose software report lists Xcode
+# 27.0/27.1/27.2 and the iPhoneOS 27.0/27.1/27.2 SDKs.
+# https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md
+#
+# Manual, plus a push that only touches this file, so it never runs on ordinary
+# pushes and cannot burn macOS minutes by accident.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/ios-recording.yml
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  ios-recording:
+    timeout-minutes: 60
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Select Xcode 27.2 and show the toolchain
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Require ScreenCaptureKit in the iOS SDK
+        run: |
+          set -eu
+          SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDKROOT=$SDKROOT"
+          FRAMEWORK="$SDKROOT/System/Library/Frameworks/ScreenCaptureKit.framework"
+          if [ ! -d "$FRAMEWORK" ]; then
+            echo "::error::ScreenCaptureKit is missing from $SDKROOT"
+            exit 1
+          fi
+          ls "$FRAMEWORK" | head -n 20
+
+      - name: Build the iOS bundle
+        env:
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          chmod +x tools/ios/bundle.sh
+          tools/ios/bundle.sh 2>&1 | tee /tmp/ios-build.log
+
+      - name: Verify the recorder compiled in
+        run: |
+          set -eu
+          IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
+          test -f "$IPA"
+          echo "IPA: $IPA"
+
+          rm -rf /tmp/ipa && mkdir -p /tmp/ipa
+          unzip -q "$IPA" -d /tmp/ipa
+          APP=/tmp/ipa/Payload/Rustudio.app/Rustudio
+          test -f "$APP"
+
+          # The compatibility stub never mentions ScreenCaptureKit, so a dependency
+          # on it proves RecordingBridge.swift compiled with the real recorder.
+          echo "--- ScreenCaptureKit dependency ---"
+          otool -L "$APP" | grep -i screencapturekit
+
+          # The Swift class and the three C entry points Rust calls.
+          COUNT=$(nm "$APP" | grep -c 'RustudioRecordingBridge' || true)
+          echo "RustudioRecordingBridge symbols: $COUNT"
+          test "$COUNT" -gt 0
+          nm "$APP" | grep -q '_rustudio_ios_recording_start'
+          nm "$APP" | grep -q '_rustudio_ios_recording_stop'
+          nm "$APP" | grep -q '_rustudio_ios_recording_status'
+
+          # The SDK it was built against, and the deployment target it kept.
+          otool -l "$APP" | grep -A6 'LC_BUILD_VERSION' | tee /tmp/build-version.txt
+          grep -q 'platform IOS' /tmp/build-version.txt
+          grep -q 'minos 15.0' /tmp/build-version.txt
+          grep -qE 'sdk 27\.[0-9]+' /tmp/build-version.txt
+
+          # The Swift compiler really resolved the module for this target.
+          grep -i 'ScreenCaptureKit' /tmp/ios-build.log | head -n 5 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-ios-recording-ipa
+          path: target/ios/rustudio-*-ios.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        run: |
+          set -eu
+          IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
+          {
+            echo "### Recording-enabled iOS IPA"
+            echo ""
+            echo "- Commit: \`${{ github.sha }}\`"
+            echo "- Xcode: \`$(xcodebuild -version | head -n 1)\`"
+            echo "- iOS SDK: \`$(xcrun --sdk iphoneos --show-sdk-version)\`"
+            echo "- IPA: \`$(basename "$IPA")\`, $(du -h "$IPA" | cut -f1)"
+            echo ""
+            echo "ScreenCaptureKit is linked, so RecordingBridge.swift compiled with"
+            echo "the real recorder rather than the compatibility stub."
+          } >> "$GITHUB_STEP_SUMMARY"
