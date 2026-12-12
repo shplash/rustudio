@@ -733,7 +733,7 @@ impl Editor {
                 );
             });
             ui.add_space(4.0);
-            info_banner(ui, "Runs only while MCP Server is on, this option is enabled, and an MCP client is connected. Arms 15 seconds after backgrounding; stops on disconnect or foreground return.");
+            info_banner(ui, "Runs while MCP Server and this option are enabled and an MCP client is connected. Location permission is requested when you enable this option. The location session is established while Rustudio is open so iOS can continue it after backgrounding. Background App Refresh is an additional iOS-managed, best-effort wake-up; it does not guarantee continuous MCP execution.");
         }
 
         ui.add_space(12.0);
