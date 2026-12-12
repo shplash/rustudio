@@ -220,8 +220,9 @@ entitlement, no microphone key, no audio background mode, and no
   refusal elsewhere.
 - `src/mcp/mod.rs`: `mcp_gate` refusing a tool that needs the window while
   iOS has the app suspended, and `mcp_suspend` failing the calls in flight.
-- `.github/workflows/ios-recording.yml`: asserts this file's symbols too, and
-  reads `otool -lv` so its own `platform IOS` check can pass.
+- `.github/workflows/ios-recording.yml`: asserts this file's symbols too,
+  reads `otool -lv` so its own `platform IOS` check can pass, and checks the
+  built plist's `screen-capture` background mode.
 - `tools/ios/Info.plist` + `src/native_loop.rs`, `src/app.rs`: the
   background mode and the suspended MCP pump — see
   [MCP-BACKGROUND.md](MCP-BACKGROUND.md).

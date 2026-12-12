@@ -118,6 +118,12 @@ jobs:
           # connected scene (without it the app runs with a black screen).
           strings "$APP" | grep -q 'UISceneWillConnectNotification'
 
+          # The screen-capture background mode, asserted the way iOS reads it
+          # from the built plist: it is what lets a full-display stream keep
+          # running while the app isn't frontmost (MCP-BACKGROUND.md).
+          echo "$PLIST" | grep -A3 'UIBackgroundModes' | tee /tmp/background-modes.txt
+          grep -q 'screen-capture' /tmp/background-modes.txt
+
           # The SDK it was built against, and the deployment target it kept.
           # `otool -l` prints the platform by number, so `-v` is what names it.
           otool -lv "$APP" | grep -A6 'LC_BUILD_VERSION' | tee /tmp/build-version.txt
