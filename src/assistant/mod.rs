@@ -662,6 +662,10 @@ pub struct Assistant {
     pub active_voice_delegation_id: Option<String>,
     pub active_voice_thread_id: Option<String>,
     pub voice_completion_pending: bool,
+    /// Whether the dedicated Voice Mode window is visible.
+    pub voice_mode_open: bool,
+    #[cfg(target_os = "ios")]
+    pub voice_session: Option<voice::VoiceSessionHandle>,
     pub summary_modal: Option<CompactMarker>,
     pub compaction: Option<ActiveCompaction>,
     pub compaction_notice: Option<(String, bool)>,
@@ -720,6 +724,9 @@ impl Default for Assistant {
             active_voice_delegation_id: None,
             active_voice_thread_id: None,
             voice_completion_pending: false,
+            voice_mode_open: false,
+            #[cfg(target_os = "ios")]
+            voice_session: None,
             summary_modal: None,
             compaction: None,
             compaction_notice: None,
@@ -1553,6 +1560,59 @@ impl Editor {
         {
             wasm_bindgen_futures::spawn_local(run_web_worker(session, cmd_rx, evt_tx, ctx));
         }
+    }
+
+    /// Start a GPT-Live session using the OpenAI API key stored for the OpenAI
+    /// provider. ChatGPT OAuth is intentionally not reused: it authorizes
+    /// Responses API requests, not the Live audio endpoint.
+    #[cfg(target_os = "ios")]
+    pub fn assistant_start_voice_mode(&mut self) -> Result<(), String> {
+        if self.assistant.voice_session.as_ref().is_some_and(|session| session.is_active()) {
+            self.assistant.voice_mode_open = true;
+            return Ok(());
+        }
+        self.assistant.voice_session = None;
+        let api_key = secrets::get_provider_key("openai").ok_or_else(|| {
+            "GPT-Live requires an OpenAI API key. Add one under Assistant Settings → Providers. ChatGPT OAuth cannot authenticate Live sessions.".to_string()
+        })?;
+        let thread_id = self.assistant.active_thread_id.clone();
+        let session = voice::VoiceSessionHandle::start(
+            api_key,
+            thread_id,
+            self.assistant.voice_commands.clone(),
+            self.assistant.voice_replies.clone(),
+        )?;
+        self.assistant.voice_session = Some(session);
+        self.assistant.voice_mode_open = true;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn assistant_start_voice_mode(&mut self) -> Result<(), String> {
+        Err("Voice Mode is currently available only in the native iOS app.".into())
+    }
+
+    pub fn assistant_stop_voice_mode(&mut self) {
+        #[cfg(target_os = "ios")]
+        if let Some(session) = self.assistant.voice_session.as_ref() {
+            session.stop();
+        }
+    }
+
+    pub fn assistant_voice_mode_active(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            self.assistant.voice_session.as_ref().is_some_and(|session| session.is_active())
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn assistant_voice_mode_snapshot(&self) -> Option<voice::VoiceSessionSnapshot> {
+        self.assistant.voice_session.as_ref().map(|session| session.snapshot())
     }
 
     /// Queue a finalized GPT-Live transcript for the active thread. This method
