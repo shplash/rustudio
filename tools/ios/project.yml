@@ -48,6 +48,7 @@ targets:
       - sdk: CoreAudio.framework
       - sdk: CoreFoundation.framework
       - sdk: CoreGraphics.framework
+      - sdk: CoreLocation.framework
       - sdk: CoreHaptics.framework
       - sdk: CoreText.framework
       - sdk: Foundation.framework

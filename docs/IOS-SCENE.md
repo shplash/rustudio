@@ -120,16 +120,16 @@ manifest and the scene delegate work the same way, and the winit patch's
 - The Rust event loop, the renderer, `NativeLoop`, and `rustudio::run`.
 - `RustudioAppDelegate` (still the app delegate `UIApplicationMain` installs),
   and its open-URL hook.
-- ScreenCaptureKit: `RecordingBridge.swift` and `LiveFrameBridge.swift` do not
-  touch windows or the scene, so recording and live frames stay linked.
+- ScreenCaptureKit gameplay recording (`RecordingBridge.swift`) does not touch
+  windows or the scene. The optional MCP keep-alive uses Core Location.
 - The MCP server and its tools.
 - Android, desktop and Web builds: only `platform_impl/ios` and the iOS
   `Info.plist` changed.
 
 ## Verification
 
-The `xcode-27` workflow's "Verify the recorder and live frames compiled in"
-step now also checks:
+The `xcode-27` workflow's "Verify gameplay recording and MCP background
+keep-alive compiled in" step also checks:
 
 - `UIApplicationSceneManifest` and `RustudioSceneDelegate` in the IPA's
   `Info.plist`;
@@ -142,8 +142,8 @@ and both the delegate class and the notification were found.
 
 Then, on the iPhone 15 Pro (iOS 27.0.1), the launch and regression checks:
 launch, the editor renders, a project opens, touch works, Play works,
-backgrounding and reopening work, the screenshot tool works, `screen_capture`
-still works, and installing through both Feather and LiveContainer.
+backgrounding and reopening work, the ordinary screenshot tool works, gameplay
+recording starts and stops, and installing through both Feather and LiveContainer.
 
 ## Upstream, and when this patch goes
 

@@ -91,18 +91,6 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("screenshot", Read, false, false,
         "A PNG of the 3D view once everything in sight has loaded (or after 20 s). Returned as an image; with `path` it is also saved there.",
         r#"{"path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
-    tool!("screen_capture", Read, false, false,
-        "A fresh frame of the screen as a JPEG image (at most 1280 wide), with its size, `ageMs` and the capture session it came from. Only a frame the stream has delivered is returned: a call while the stream is off, starting, suspended or failed returns the state and an error, never an old picture. A screen that hasn't changed keeps the frame it last showed; `ageMs` says how long ago that was. `scope` (status) says what the frames show: app is Rustudio's own windows and layers, display is the whole iPhone screen.",
-        "{}", []),
-    tool!("screen_capture_start", Read, false, false,
-        "Turns on live screen frames for one capture session. The first call presents Apple's picker, and the person's choice is the permission; the selection is then kept for the session, so calling this again (or after Rustudio went to the background) never opens the picker again: it returns the running or resumed state. Only screen_capture_stop ends the session, and the next start presents the picker again. `scope` app (default) is the app windows picker; display is the full-display picker, which captures the entire iPhone screen (Minis and anything else on it) and needs the `screen-capture` background mode, so use it deliberately.",
-        r#"{"scope": {"enum": ["app", "display"], "description": "app (default): Rustudio's own windows and layers. display: the whole iPhone screen, with the wider privacy meaning; a running session keeps its scope and must be stopped to change it."}}"#, []),
-    tool!("screen_capture_stop", Read, false, false,
-        "Ends the capture session: stops the stream, forgets the frames and the person's selection, so a later screen_capture_start presents Apple's picker again.",
-        "{}", []),
-    tool!("screen_capture_status", Read, false, false,
-        "The capture session without a frame: state (idle, picking, starting, streaming, suspended, failed), scope, whether Rustudio is in the background, whether the selection is kept, the session and how many times the picker was presented (with the last reason), frames delivered, the latest frame's size and age, the last transition, and the error when one happened.",
-        "{}", []),
     tool!("list_plugins", Read, false, false,
         "The Studio plugins loaded in this window: id, name, file, whether running, errors.",
         "{}", []),
@@ -245,12 +233,6 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"quiet": {"type": "number", "minimum": 0, "maximum": 60}, "timeout": {"type": "number", "minimum": 1, "maximum": 600}}"#, []),
 ];
 
-/// Tools that need the iOS ScreenCaptureKit bridge (`LiveFrameBridge.swift`):
-/// every other target hides them.
-#[cfg(not(target_os = "ios"))]
-pub(crate) const IOS_SCREEN_TOOLS: &[&str] =
-    &["screen_capture", "screen_capture_start", "screen_capture_stop", "screen_capture_status"];
-
 /// Tools that require native disk/plugin access are hidden on `wasm32`.
 pub fn available_on_target(name: &str) -> bool {
     // Live screen frames come from the iOS app; no other target has the bridge.
@@ -292,13 +274,11 @@ pub fn find(name: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|t| t.name == name && available_on_target(t.name))
 }
 
-/// Tools whose answer needs only the document, the Output and MCP state: no
-/// window, GPU readback, input or Play. They are the only ones a suspended
-/// iOS app runs (see `Editor::mcp_suspend` and docs/MCP-BACKGROUND.md);
-/// everything else is refused in the background rather than run without a
-/// surface. ScreenCaptureKit frames are native and safe; `screenshot` is not
-/// (it reads the wgpu view). Every one changes nothing, so the list stays
-/// inside the read group (the test says so).
+/// Tools whose answer needs only the document, Output and MCP state: no window,
+/// GPU readback, input or Play. They are the only ones a suspended iOS app runs
+/// (see `Editor::mcp_suspend` and docs/MCP-BACKGROUND.md); everything else is
+/// refused rather than run without a surface. Every one changes nothing, so
+/// the list stays inside the read group (the test says so).
 pub const BACKGROUND_SAFE: &[&str] = &[
     "session_info",
     "get_tree",
@@ -311,10 +291,6 @@ pub const BACKGROUND_SAFE: &[&str] = &[
     "file_sync_status",
     "file_sync_diff",
     "list_plugins",
-    "screen_capture",
-    "screen_capture_start",
-    "screen_capture_stop",
-    "screen_capture_status",
 ];
 
 pub fn background_safe(name: &str) -> bool {
@@ -369,9 +345,10 @@ mod tests {
         // Read tools never write; live tools are the live group's.
         assert!(TOOLS.iter().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
-        // Screen frames come from the iOS app's ScreenCaptureKit bridge.
-        #[cfg(not(target_os = "ios"))]
-        assert!(find("screen_capture").is_none());
+        // The removed live visual-inspection tools must not be exposed.
+        for name in ["screen_capture", "screen_capture_start", "screen_capture_stop", "screen_capture_status"] {
+            assert!(find(name).is_none(), "{name} must not be exposed");
+        }
     }
 
     #[test]
@@ -401,8 +378,10 @@ mod tests {
         ] {
             assert!(!background_safe(name), "{name} needs the editor and must be refused");
         }
-        // ScreenCaptureKit frames are native, `screenshot` reads the wgpu view.
-        assert!(background_safe("screen_capture"));
+        // The ordinary screenshot tool still needs the foreground wgpu view.
+        for name in ["screen_capture", "screen_capture_start", "screen_capture_stop", "screen_capture_status"] {
+            assert!(!background_safe(name));
+        }
         assert!(!background_safe("screenshot"));
     }
 }

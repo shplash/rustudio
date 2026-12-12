@@ -42,9 +42,10 @@ ScreenCaptureKit, not ReplayKit.
   VNC apps needing persistent background capture; not used here.
 - **No microphone key.** Microphone capture stays off, so
   `NSMicrophoneUsageDescription` is not added.
-- **`UIBackgroundModes` not added.** Apple's sample uses `screen-capture` (and
-  `audio`) so a stream survives backgrounding. Rustudio stops recording when the
-  app enters the background instead, so it needs neither.
+- **No ScreenCaptureKit `screen-capture` background mode for recording.**
+  The recorder stops when Rustudio enters the background. The separate optional
+  MCP keep-alive declares the Core Location `location` mode; the recorder does
+  not use that mode.
 
 ## Build requirement: an SDK with ScreenCaptureKit
 

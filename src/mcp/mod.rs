@@ -659,6 +659,17 @@ impl Mcp {
         if !want {
             self.error = None;
         }
+        #[cfg(target_os = "ios")]
+        {
+            let has_connected_mcp_client = self.web.as_ref().is_some_and(|w| {
+                matches!(w.state(), web_transport::WebState::Connected) && !w.clients().is_empty()
+            });
+            rustudio_core::ios_ffi::set_mcp_background_keepalive(
+                self.settings.enabled
+                    && self.settings.background_keepalive
+                    && has_connected_mcp_client,
+            );
+        }
     }
 
     fn stop_server(&mut self) {

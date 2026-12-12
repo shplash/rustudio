@@ -721,6 +721,21 @@ impl Editor {
             }
         });
 
+        #[cfg(target_os = "ios")]
+        {
+            ui.add_space(8.0);
+            setting_row(ui, narrow, "Background Keep-Alive", |ui| {
+                changed |= toggle_row(
+                    ui,
+                    &mut self.mcp.settings.background_keepalive,
+                    Some("Optional Core Location background activity. Requires iOS 17+ and When In Use location permission. Location updates are used only as an execution signal; coordinates are never read, stored or sent. The system shows its location indicator and battery use may increase."),
+                    touch_sized,
+                );
+            });
+            ui.add_space(4.0);
+            info_banner(ui, "Runs only while MCP Server is on, this option is enabled, and an MCP client is connected. Arms 15 seconds after backgrounding; stops on disconnect or foreground return.");
+        }
+
         ui.add_space(12.0);
         section_divider(ui);
         ui.add_space(12.0);
@@ -877,6 +892,8 @@ impl Editor {
                 ui.add_space(10.0);
                 let hint = if cfg!(target_arch = "wasm32") {
                     "Keep Rustudio Web in the foreground while an agent calls tools (iOS pauses background tabs)."
+                } else if cfg!(target_os = "ios") {
+                    "Background MCP servicing is optional and uses Background Keep-Alive above; iOS may still suspend or terminate the app."
                 } else {
                     "Keep Rustudio in the foreground while an agent calls tools (mobile OSes pause background apps)."
                 };

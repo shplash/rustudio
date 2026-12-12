@@ -56,15 +56,11 @@ The rest of `docs/`:
   no recording code exists yet.
 - [docs/RECORDING.md](docs/RECORDING.md): the native iOS gameplay recorder
   (`tools/ios/Sources/RecordingBridge.swift`, ScreenCaptureKit) and what still
-  needs a physical device.
-- [docs/LIVE-SCREEN.md](docs/LIVE-SCREEN.md): live screen frames for the MCP
-  tools (`tools/ios/Sources/LiveFrameBridge.swift`, ScreenCaptureKit): the
-  capture session and scope, what a frame shows, what it doesn't, and what
-  still needs a physical device.
-- [docs/MCP-BACKGROUND.md](docs/MCP-BACKGROUND.md): what an MCP call gets
-  while Rustudio is in the background on iOS (`src/mcp/native_relay.rs`,
-  `src/native_loop.rs`, `tools::background_safe`), the `screen-capture`
-  background mode, and the limits iOS puts on it.
+  needs a physical device. The live visual-inspection stream was removed;
+  ordinary MCP `screenshot` and gameplay recording remain.
+- [docs/MCP-BACKGROUND.md](docs/MCP-BACKGROUND.md): optional iOS Core Location
+  background keep-alive (`McpBackgroundKeepAlive.swift`), the MCP suspended
+  event-loop pump, read-only tool allowlist, and iOS lifecycle limitations.
 - [docs/IOS-SCENE.md](docs/IOS-SCENE.md): the UIScene life cycle iOS 27
   requires (`tools/ios/Info.plist`, `SceneDelegate.swift`, the patched
   `vendor/winit`), and the launch crash it fixes.

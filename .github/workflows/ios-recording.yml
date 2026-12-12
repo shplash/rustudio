@@ -1,6 +1,6 @@
-name: iOS IPA (ScreenCaptureKit recording)
+name: iOS IPA (recording and MCP background keep-alive)
 
-# Builds the iOS .ipa with the real ScreenCaptureKit recorder compiled in.
+# Builds the iOS .ipa with gameplay recording and optional Core Location MCP keep-alive.
 #
 # The plain "iOS IPA" workflow stays on `macos-latest` (Xcode 26.6, iPhoneOS 26.5),
 # whose SDK has no ScreenCaptureKit, so that build carries the compatibility stub
@@ -70,7 +70,7 @@ jobs:
           chmod +x tools/ios/bundle.sh
           tools/ios/bundle.sh 2>&1 | tee /tmp/ios-build.log
 
-      - name: Verify the recorder and live frames compiled in
+      - name: Verify gameplay recording and MCP background keep-alive compiled in
         run: |
           set -eu
           IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
@@ -83,8 +83,7 @@ jobs:
           test -f "$APP"
 
           # The compatibility stubs never mention ScreenCaptureKit, so a dependency
-          # on it proves RecordingBridge.swift and LiveFrameBridge.swift compiled
-          # with the real ScreenCaptureKit code.
+          # on it proves RecordingBridge.swift compiled with the real framework.
           echo "--- ScreenCaptureKit dependency ---"
           otool -L "$APP" | grep -i screencapturekit
 
@@ -96,13 +95,9 @@ jobs:
           nm "$APP" | grep -q '_rustudio_ios_recording_stop'
           nm "$APP" | grep -q '_rustudio_ios_recording_status'
 
-          COUNT=$(nm "$APP" | grep -c 'RustudioLiveScreenBridge' || true)
-          echo "RustudioLiveScreenBridge symbols: $COUNT"
-          test "$COUNT" -gt 0
-          nm "$APP" | grep -q '_rustudio_ios_live_start'
-          nm "$APP" | grep -q '_rustudio_ios_live_stop'
-          nm "$APP" | grep -q '_rustudio_ios_live_status'
-          nm "$APP" | grep -q '_rustudio_ios_live_frame'
+          # The Core Location background keep-alive bridge must be linked.
+          nm "$APP" | grep -q 'RustudioMcpBackgroundKeepAlive'
+          nm "$APP" | grep -q '_rustudio_ios_mcp_background_keepalive_set_enabled'
 
           # iOS 27 refuses to launch an app built with its SDK that has no scene
           # manifest. The manifest names `RustudioSceneDelegate`; the class is
@@ -118,11 +113,15 @@ jobs:
           # connected scene (without it the app runs with a black screen).
           strings "$APP" | grep -q 'UISceneWillConnectNotification'
 
-          # The screen-capture background mode, asserted the way iOS reads it
-          # from the built plist: it is what lets a full-display stream keep
-          # running while the app isn't frontmost (MCP-BACKGROUND.md).
-          echo "$PLIST" | grep -A3 'UIBackgroundModes' | tee /tmp/background-modes.txt
-          grep -q 'screen-capture' /tmp/background-modes.txt
+          # Location mode is required by the optional MCP keep-alive. The obsolete
+          # screen-capture mode must not remain in the built application.
+          echo "$PLIST" | grep -A5 'UIBackgroundModes' | tee /tmp/background-modes.txt
+          grep -q 'location' /tmp/background-modes.txt
+          if grep -q 'screen-capture' /tmp/background-modes.txt; then
+            echo "::error::Obsolete screen-capture background mode remains"
+            exit 1
+          fi
+          echo "$PLIST" | grep -q 'NSLocationWhenInUseUsageDescription'
 
           # The SDK it was built against, and the deployment target it kept.
           # `otool -l` prints the platform by number, so `-v` is what names it.
@@ -146,17 +145,18 @@ jobs:
           set -eu
           IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
           {
-            echo "### Recording-enabled iOS IPA"
+            echo "### iOS IPA: gameplay recording + MCP background keep-alive"
             echo ""
             echo "- Commit: \`${{ github.sha }}\`"
             echo "- Xcode: \`$(xcodebuild -version | head -n 1)\`"
             echo "- iOS SDK: \`$(xcrun --sdk iphoneos --show-sdk-version)\`"
             echo "- IPA: \`$(basename "$IPA")\`, $(du -h "$IPA" | cut -f1)"
             echo ""
-            echo "ScreenCaptureKit is linked, so RecordingBridge.swift and"
-            echo "LiveFrameBridge.swift compiled with the real ScreenCaptureKit"
-            echo "code rather than the compatibility stubs."
+            echo "ScreenCaptureKit is linked for gameplay recording."
+            echo "The Core Location keep-alive bridge and location background mode"
+            echo "are present; the old live visual-inspection stream is removed."
             echo ""
-            echo "On the phone: MCP tool \`screen_capture_start\` asks the person in"
-            echo "Apple's picker, then \`screen_capture\` returns a frame."
+            echo "On the phone: enable MCP Server + Background Keep-Alive in Rustudio."
+            echo "Grant When In Use permission, switch to Minis, and test a read-only MCP"
+            echo "tool after Rustudio has been backgrounded for at least 60 seconds."
           } >> "$GITHUB_STEP_SUMMARY"

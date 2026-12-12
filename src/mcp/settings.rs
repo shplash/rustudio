@@ -137,6 +137,8 @@ pub struct McpSettings {
     pub session_id: String,
     /// Calls must carry `Authorization: Bearer <token>` (or OAuth 2.1 on Web).
     pub require_token: bool,
+    /// Optional iOS Core Location-backed background servicing; explicit opt-in.
+    pub background_keepalive: bool,
     pub token: String,
     pub groups: Groups,
     pub confirm: Confirm,
@@ -149,6 +151,7 @@ impl Default for McpSettings {
             port: DEFAULT_PORT,
             session_id: String::new(),
             require_token: true,
+            background_keepalive: false,
             token: String::new(),
             groups: Groups::default(),
             confirm: Confirm::Live,
@@ -294,6 +297,7 @@ mod tests {
     fn defaults_keep_live_writes_off_and_make_a_token() {
         let s = McpSettings::load(None);
         assert!(!s.enabled);
+        assert!(!s.background_keepalive);
         assert!(s.groups.read && s.groups.edit && !s.groups.live);
         assert_eq!(s.confirm, Confirm::Live);
         assert_eq!(s.token.len(), 32);
@@ -308,6 +312,7 @@ mod tests {
         s.enabled = true;
         s.port = 45000;
         s.groups.live = true;
+        s.background_keepalive = true;
         s.confirm = Confirm::Writes;
         s.save(&file).unwrap();
         let back = McpSettings::load(Some(&file));
