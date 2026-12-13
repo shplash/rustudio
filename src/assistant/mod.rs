@@ -1571,7 +1571,12 @@ impl Editor {
             self.assistant.voice_mode_open = true;
             return Ok(());
         }
+        if self.assistant.active_voice_delegation_id.is_some() {
+            return Err("A Roblox task from the previous voice session is still running. It has not been cancelled; wait for it to finish before starting another voice session.".into());
+        }
         self.assistant.voice_session = None;
+        self.assistant.voice_commands.clear_pending();
+        self.assistant.voice_replies.clear_pending();
         let api_key = secrets::get_provider_key("openai").ok_or_else(|| {
             "GPT-Live requires an OpenAI API key. Add one under Assistant Settings → Providers. ChatGPT OAuth cannot authenticate Live sessions.".to_string()
         })?;
