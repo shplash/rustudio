@@ -1591,7 +1591,7 @@ impl Editor {
             return Err("A Roblox task from the previous voice session is still running. It has not been cancelled; wait for it to finish before starting another voice session.".into());
         }
         self.assistant.voice_session = None;
-        self.assistant.voice_commands.clear_pending();
+        self.assistant.voice_commands.clear_session();
         self.assistant.voice_replies.clear_pending();
         let gateway_url = self.assistant.voice_gateway_url.trim().to_string();
         if gateway_url.is_empty() {
