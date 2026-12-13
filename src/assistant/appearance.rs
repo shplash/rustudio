@@ -161,15 +161,15 @@ impl AssistantAppearanceConfig {
     }
 
     pub fn body_font_size(&self) -> f32 {
-        (13.0 * self.font_scale.multiplier()).clamp(10.5, 18.0)
+        (14.0 * self.font_scale.multiplier()).clamp(11.5, 19.0)
     }
 
     pub fn small_font_size(&self) -> f32 {
-        (11.5 * self.font_scale.multiplier()).clamp(9.5, 15.5)
+        (12.0 * self.font_scale.multiplier()).clamp(10.0, 16.0)
     }
 
     pub fn code_font_size(&self) -> f32 {
-        (12.0 * self.font_scale.multiplier()).clamp(10.0, 16.5)
+        (13.0 * self.font_scale.multiplier()).clamp(10.5, 17.5)
     }
 
     pub fn user_bubble_pad(&self) -> (i8, i8) {

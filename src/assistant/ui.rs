@@ -448,14 +448,19 @@ fn render_message_actions_with_compact(
     }
     let copied = assistant_is_copied(ui.ctx(), msg_key);
     let mut compact_clicked = false;
+    // Give the action row the full transcript width and allow it to wrap on
+    // narrow dock/mobile layouts instead of painting controls beyond the edge.
+    let action_width = ui.available_width().max(1.0);
+    ui.set_width(action_width);
+    ui.set_max_width(action_width);
     let draw_btns = |ui: &mut egui::Ui, compact_clicked: &mut bool| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = 5.0;
         let copy_lbl = if copied { "Copied" } else { "Copy" };
         if ui
             .add(
                 egui::Button::new(
                     RichText::new(copy_lbl)
-                        .size(10.5)
+                        .size(11.5)
                         .color(if copied { OK_GREEN } else { text_faint() }),
                 )
                 .fill(Color32::TRANSPARENT)
@@ -469,7 +474,7 @@ fn render_message_actions_with_compact(
         }
         if ui
             .add(
-                egui::Button::new(RichText::new("Select").size(10.5).color(text_faint()))
+                egui::Button::new(RichText::new("Select").size(11.5).color(text_faint()))
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(4)),
@@ -485,7 +490,7 @@ fn render_message_actions_with_compact(
                 .add(
                     egui::Button::new(
                         RichText::new("Compact here")
-                            .size(10.5)
+                            .size(11.5)
                             .color(text_faint()),
                     )
                     .fill(Color32::TRANSPARENT)
@@ -499,13 +504,15 @@ fn render_message_actions_with_compact(
         }
     };
     if align_right {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.set_width(action_width);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 draw_btns(ui, &mut compact_clicked);
             });
         });
     } else {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.set_width(action_width);
             draw_btns(ui, &mut compact_clicked);
         });
     }
@@ -652,8 +659,35 @@ impl Editor {
         }
     }
 
-    /// Main dockable AI Assistant panel UI.
+    /// Main dockable AI Assistant panel UI. Full-page mode reuses the same chat
+    /// renderer in a foreground area, preserving one transcript/composer/agent loop.
     pub fn assistant_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let full_page = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("assistant_full_page")).unwrap_or(false));
+        if full_page {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::new("assistant_full_page_surface"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .interactable(true)
+                .show(&ctx, |area_ui| {
+                    let (rect, _) = area_ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                    let mut content = area_ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    content.set_clip_rect(rect);
+                    content.set_min_size(rect.size());
+                    content.set_max_size(rect.size());
+                    egui::Frame::new()
+                        .fill(canvas_bg())
+                        .stroke(Stroke::new(1.0, border_subtle()))
+                        .inner_margin(Margin::same(10))
+                        .show(&mut content, |content_ui| self.assistant_ui_contents(content_ui));
+                });
+            return;
+        }
+        self.assistant_ui_contents(ui);
+    }
+
+    fn assistant_ui_contents(&mut self, ui: &mut egui::Ui) {
         let panel_rect = ui.available_rect_before_wrap();
         ui.set_max_width(panel_rect.width().max(80.0));
         let bg = canvas_bg();
@@ -1584,6 +1618,19 @@ impl Editor {
         let mut compact_now = false;
         let mut toggle_auto: Option<bool> = None;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let full_page = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("assistant_full_page")).unwrap_or(false));
+            if icon_btn(
+                ui,
+                if full_page { "arrows-minimize" } else { "arrows-maximize" },
+                14.0,
+                26.0,
+                text_muted(),
+                if full_page { "Exit full-page chat" } else { "Open full-page chat" },
+            ).clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("assistant_full_page"), !full_page));
+                ui.ctx().request_repaint();
+            }
+
             // Overflow menu button (⋯)
             let more_resp = icon_btn(ui, "dots", 16.0, 26.0, text_muted(), "Assistant options");
             if more_resp.clicked() {
@@ -1987,6 +2034,7 @@ impl Editor {
         input_max_h: f32,
         send_prompt: &mut Option<String>,
     ) {
+        let mut context_popup_act = ContextPopupAction::None;
         let busy = self.assistant.is_busy();
         let has_text = !self.assistant.input.trim().is_empty();
         let focus_id = ui.id().with("assistant_input_focused");
@@ -2154,6 +2202,25 @@ impl Editor {
                                 self.assistant.auto_approve = !self.assistant.auto_approve;
                                 self.assistant.save_store();
                             }
+
+                            // Context usage is anchored inside the composer, never floating
+                            // over the final message or its Copy / Compact actions.
+                            let ctx_snap = self.assistant_context_snapshot();
+                            let can_revert_compact = self.assistant.active_thread()
+                                .is_some_and(|t| !t.compact_markers.is_empty());
+                            let ring_resp = render_context_ring_btn(ui, &ctx_snap);
+                            egui::Popup::menu(&ring_resp)
+                                .width(248.0)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    const W: f32 = 232.0;
+                                    ui.set_width(W);
+                                    let act = render_context_popup_body(ui, W, &ctx_snap, can_revert_compact);
+                                    if act != ContextPopupAction::None {
+                                        context_popup_act = act;
+                                        ui.close();
+                                    }
+                                });
 
                             // Right: model picker + "Agent ▾" pill + circular Send/Stop button
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2717,6 +2784,12 @@ impl Editor {
                         });
                     });
                 card_rect = card_resp.response.rect;
+                match context_popup_act {
+                    ContextPopupAction::NewChat => self.assistant.new_thread(),
+                    ContextPopupAction::CompactNow => self.assistant_trigger_manual_compact(None),
+                    ContextPopupAction::RevertCompact => self.assistant_revert_last_compact(),
+                    ContextPopupAction::None => {}
+                }
 
                 // Optional status caption below composer (only for actionable status / BYOK info;
                 // omits the redundant AI disclaimer banner to maximize chat space).
@@ -2737,84 +2810,8 @@ impl Editor {
                 }
             });
 
-        // Floating strip directly above the composer card (selection chip on the left,
-        // context ring on the right). Drawn as a zero-layout-impact overlay so neither
-        // selecting objects nor the context ring ever shifts the composer or transcript.
-        if !compact_ime && card_rect.is_positive() && card_rect.width() >= 60.0 {
-            let strip_h = 26.0;
-            let strip_rect = Rect::from_min_max(
-                Pos2::new(card_rect.min.x, card_rect.min.y - strip_h - 4.0),
-                Pos2::new(card_rect.max.x, card_rect.min.y - 4.0),
-            );
-            let mut strip_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(strip_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            strip_ui.set_clip_rect(ui.clip_rect());
-
-            let ctx_snap = self.assistant_context_snapshot();
-            let can_revert_compact = self
-                .assistant
-                .active_thread()
-                .is_some_and(|t| !t.compact_markers.is_empty());
-            let ring_reserve = 32.0;
-            let max_chip_w = (strip_rect.width() - ring_reserve).max(40.0);
-
-            if let Some(&first_sel) = self.game.doc.selection.first() {
-                let sel_path = tree::path(&self.game.doc, first_sel);
-                let extra = if self.game.doc.selection.len() > 1 {
-                    format!(" +{}", self.game.doc.selection.len() - 1)
-                } else {
-                    String::new()
-                };
-                let max_chars = ((max_chip_w - 30.0) / 6.2).floor().clamp(8.0, 40.0) as usize;
-                let label_text = format!("{}{extra}", truncate_label(&sel_path, max_chars));
-                Frame::new()
-                    .fill(composer_bg())
-                    .corner_radius(CornerRadius::same(7))
-                    .stroke(Stroke::new(1.0, composer_border()))
-                    .inner_margin(Margin::symmetric(7, 3))
-                    .show(&mut strip_ui, |ui| {
-                        ui.set_max_width(max_chip_w);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                            ti::paint(ui.painter(), ir, "cube", theme::select());
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(label_text).size(11.0).color(theme::text()),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
-            }
-
-            let mut popup_act = ContextPopupAction::None;
-            strip_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let ring_resp = render_context_ring_btn(ui, &ctx_snap);
-                egui::Popup::menu(&ring_resp)
-                    .width(248.0)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                        const W: f32 = 232.0;
-                        ui.set_width(W);
-                        let act =
-                            render_context_popup_body(ui, W, &ctx_snap, can_revert_compact);
-                        if act != ContextPopupAction::None {
-                            popup_act = act;
-                            ui.close();
-                        }
-                    });
-            });
-            match popup_act {
-                ContextPopupAction::NewChat => self.assistant.new_thread(),
-                ContextPopupAction::CompactNow => self.assistant_trigger_manual_compact(None),
-                ContextPopupAction::RevertCompact => self.assistant_revert_last_compact(),
-                ContextPopupAction::None => {}
-            }
-        }
+        // Context controls now live in the composer action bar. Keeping them out of
+        // the transcript's floating overlay prevents them covering message actions.
     }
 }
 
@@ -2861,7 +2858,14 @@ fn render_plan_card(
                             "chevron-right"
                         };
                         let title = if total > 0 {
-                            format!("{}  ({done_cnt}/{total})", plan.title)
+                            let progress = format!("{done_cnt}/{total}");
+                            if plan.finalized {
+                                format!("{}  · Complete ({progress})", plan.title)
+                            } else {
+                                format!("{}  · {progress}", plan.title)
+                            }
+                        } else if plan.finalized {
+                            format!("{}  · Complete", plan.title)
                         } else {
                             plan.title.clone()
                         };
@@ -3232,8 +3236,27 @@ fn render_activity_group(
     let summary = {
         let mut parts: Vec<String> = Vec::new();
         if tool_count > 0 {
+            let mut completed_tools = 0usize;
+            let mut running_tools = 0usize;
+            let mut failed_tools = 0usize;
+            for step in steps {
+                if let ActivityStep::Tool { msg_idx, tool_idx } = *step {
+                    match messages[msg_idx].tool_calls[tool_idx].status {
+                        ToolCallStatus::Done => completed_tools += 1,
+                        ToolCallStatus::Running | ToolCallStatus::AwaitingApproval => running_tools += 1,
+                        ToolCallStatus::Error | ToolCallStatus::Denied => failed_tools += 1,
+                    }
+                }
+            }
+            let status = if failed_tools > 0 {
+                format!(" · {failed_tools} failed")
+            } else if running_tools > 0 {
+                format!(" · {running_tools} active")
+            } else {
+                String::new()
+            };
             parts.push(format!(
-                "{tool_count} tool {}",
+                "{tool_count} tool {} · {completed_tools} complete{status}",
                 if tool_count == 1 { "call" } else { "calls" }
             ));
         }
