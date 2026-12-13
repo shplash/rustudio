@@ -761,29 +761,66 @@ fn generate_host_uuid() -> Result<String, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn is_supported_host_id(value: &str) -> bool {
+    let value = value.trim();
+    if let Some(uuid) = value.strip_prefix("urn:uuid:") {
+        let parts: Vec<&str> = uuid.split('-').collect();
+        return parts.len() == 5
+            && [8, 4, 4, 4, 12].iter().zip(parts.iter()).all(|(len, part)| {
+                part.len() == *len && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+    }
+    value.strip_prefix("urn:ietf:params:oauth:jwk-thumbprint:").is_some_and(|id| !id.is_empty())
+        || value.strip_prefix("did:key:").is_some_and(|id| !id.is_empty())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn ensure_registered_client(
     issuer: &str,
     _discovery: &OidcDiscovery,
 ) -> Result<RegisteredOAuthClient, String> {
-    if let Some(existing) = load_registered_client(issuer) {
+    let normalized_issuer = normalize_issuer(issuer).to_string();
+    let existing = load_registered_client(issuer);
+
+    // Preserve a supported host ID from an older client record when migrating
+    // to the dedicated host slot. Otherwise create one UUIDv4 and persist it.
+    let host_slot = secrets::OAUTH_OPENAI_HOST_SLOT;
+    let ext_agent_host_id = match secrets::load_secret(host_slot) {
+        Some(id) if is_supported_host_id(&id) => id,
+        _ => {
+            let previous = existing.as_ref()
+                .map(|client| client.ext_agent_host_id.as_str())
+                .filter(|id| is_supported_host_id(id));
+            let id = if let Some(previous) = previous {
+                previous.to_string()
+            } else {
+                generate_host_uuid()?
+            };
+            secrets::save_secret(host_slot, &id)?;
+            id
+        }
+    };
+
+    if let Some(existing) = existing {
         if existing.client_id != "dynamic_agent_client" {
-            return Ok(existing);
+            let updated = RegisteredOAuthClient {
+                issuer: normalized_issuer,
+                client_id: existing.client_id,
+                ext_agent_host_id,
+                registered_at_secs: existing.registered_at_secs,
+            };
+            if updated.ext_agent_host_id != existing.ext_agent_host_id {
+                save_registered_client(&updated)?;
+            }
+            return Ok(updated);
         }
     }
 
     // OpenAI's OSS flow does not use a separate /oauth/register endpoint.
     // First-time registration happens in the browser authorization request;
     // OpenAI returns the issued client_id to the loopback callback.
-    let host_slot = secrets::OAUTH_OPENAI_HOST_SLOT;
-    let ext_agent_host_id = if let Some(id) = secrets::load_secret(host_slot) {
-        id
-    } else {
-        let id = generate_host_uuid()?;
-        secrets::save_secret(host_slot, &id)?;
-        id
-    };
     Ok(RegisteredOAuthClient {
-        issuer: normalize_issuer(issuer).to_string(),
+        issuer: normalized_issuer,
         client_id: "dynamic_agent_client".into(),
         ext_agent_host_id,
         registered_at_secs: 0,
@@ -1509,6 +1546,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(denied.contains("access_denied"));
+    }
+
+    #[test]
+    fn host_id_validation_accepts_supported_formats_and_rejects_legacy_values() {
+        assert!(is_supported_host_id("urn:uuid:123e4567-e89b-42d3-a456-426614174000"));
+        assert!(is_supported_host_id("urn:ietf:params:oauth:jwk-thumbprint:abc123"));
+        assert!(is_supported_host_id("did:key:z6MkTest"));
+        assert!(!is_supported_host_id("base64-random-host-id"));
+        assert!(!is_supported_host_id("urn:uuid:not-a-uuid"));
     }
 
     #[test]
