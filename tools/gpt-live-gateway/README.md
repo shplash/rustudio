@@ -20,8 +20,7 @@ RUSTUDIO_VOICE_GATEWAY_BIND='127.0.0.1:8787' \
 cargo run --release --manifest-path tools/gpt-live-gateway/Cargo.toml
 ```
 
-Expose the process through a TLS reverse proxy (for example Caddy or nginx) and
-configure Rustudio with:
+For a native process, keep the default loopback bind and expose it through a TLS reverse proxy (for example Caddy or nginx). For a container, the Dockerfile binds to `0.0.0.0:8787`; keep that port on a private container network and terminate TLS at the proxy. Then configure Rustudio with:
 
 ```text
 wss://your-host.example/v1/live/sessions
