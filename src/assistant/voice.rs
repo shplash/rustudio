@@ -11,6 +11,23 @@ use base64::Engine as _;
 use serde_json::{json, Value as JsonValue};
 use std::sync::{Arc, Mutex};
 
+pub fn validate_gateway_url(raw: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|error| format!("Invalid GPT-Live gateway URL: {error}"))?;
+    if !matches!(parsed.scheme(), "wss" | "ws") || parsed.host_str().is_none() {
+        return Err("GPT-Live gateway must be a ws:// or wss:// URL.".into());
+    }
+    if parsed.scheme() == "ws"
+        && !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1"))
+    {
+        return Err("Unencrypted ws:// is allowed only for a loopback development gateway. Use wss:// for remote servers.".into());
+    }
+    if !parsed.path().ends_with("/v1/live/sessions") {
+        return Err("GPT-Live gateway URL must end with /v1/live/sessions.".into());
+    }
+    Ok(())
+}
+
 pub const GPT_LIVE_MODEL: &str = "gpt-live-1.1";
 pub const GPT_LIVE_SAMPLE_RATE: u32 = 24_000;
 pub const GPT_LIVE_VOICE: &str = "marin";
@@ -416,6 +433,15 @@ mod tests {
     }
 
     #[test]
+    fn gateway_url_requires_secure_remote_transport_and_live_path() {
+        assert!(validate_gateway_url("wss://voice.example.com/v1/live/sessions").is_ok());
+        assert!(validate_gateway_url("ws://127.0.0.1:8787/v1/live/sessions").is_ok());
+        assert!(validate_gateway_url("ws://voice.example.com/v1/live/sessions").is_err());
+        assert!(validate_gateway_url("https://voice.example.com/v1/live/sessions").is_err());
+        assert!(validate_gateway_url("wss://voice.example.com/").is_err());
+    }
+
+    #[test]
     fn session_start_selects_gpt_live_and_client_delegation() {
         let event = session_start_event("start-1");
         assert_eq!(event["type"], "session.start");
@@ -550,13 +576,15 @@ pub struct VoiceSessionHandle {
 #[cfg(target_os = "ios")]
 impl VoiceSessionHandle {
     pub fn start(
-        api_key: String,
+        gateway_url: String,
+        gateway_token: String,
         thread_id: String,
         commands: InboundCommandQueue,
         replies: OutboundReplyQueue,
     ) -> Result<Self, String> {
-        if api_key.trim().is_empty() {
-            return Err("GPT-Live requires an OpenAI API key. ChatGPT OAuth is for the Responses API and cannot authenticate a Live session.".into());
+        validate_gateway_url(&gateway_url)?;
+        if gateway_token.trim().len() < 16 {
+            return Err("The GPT-Live gateway token is missing or too short.".into());
         }
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let snapshot = std::sync::Arc::new(std::sync::Mutex::new(VoiceSessionSnapshot {
@@ -570,7 +598,7 @@ impl VoiceSessionHandle {
         std::thread::Builder::new()
             .name("rustudio-gpt-live".into())
             .spawn(move || {
-                let result = run_live_session(api_key, thread_id, commands, replies, stop_rx, worker_snapshot.clone());
+                let result = run_live_session(gateway_url, gateway_token, thread_id, commands, replies, stop_rx, worker_snapshot.clone());
                 worker_commands.clear_pending();
                 if let Err(error) = result {
                     update_voice_snapshot(&worker_snapshot, |state| {
@@ -653,7 +681,8 @@ fn next_live_event_id() -> String {
 
 #[cfg(target_os = "ios")]
 fn run_live_session(
-    api_key: String,
+    gateway_url: String,
+    gateway_token: String,
     thread_id: String,
     commands: InboundCommandQueue,
     replies: OutboundReplyQueue,
@@ -667,12 +696,11 @@ fn run_live_session(
     use tungstenite::http::HeaderValue;
     use tungstenite::{connect, Message};
 
-    const ENDPOINT: &str = "wss://api.openai.com/v1/live/sessions";
-    let mut request = ENDPOINT
+    let mut request = gateway_url
         .into_client_request()
-        .map_err(|error| format!("Invalid GPT-Live WebSocket request: {error}"))?;
-    let authorization = HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
-        .map_err(|error| format!("Invalid OpenAI API key header: {error}"))?;
+        .map_err(|error| format!("Invalid GPT-Live gateway WebSocket URL: {error}"))?;
+    let authorization = HeaderValue::from_str(&format!("Bearer {}", gateway_token.trim()))
+        .map_err(|error| format!("Invalid GPT-Live gateway token header: {error}"))?;
     request.headers_mut().insert("Authorization", authorization);
 
     let (mut socket, _) = connect(request)
