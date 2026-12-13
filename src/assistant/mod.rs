@@ -664,6 +664,10 @@ pub struct Assistant {
     pub voice_completion_pending: bool,
     /// Whether the dedicated Voice Mode window is visible.
     pub voice_mode_open: bool,
+    /// Trusted server URL; the gateway, not this iOS app, holds the OpenAI key.
+    pub voice_gateway_url: String,
+    /// Transient form field. The saved gateway token lives in Keychain.
+    pub voice_gateway_token_input: String,
     #[cfg(target_os = "ios")]
     pub voice_session: Option<voice::VoiceSessionHandle>,
     pub summary_modal: Option<CompactMarker>,
@@ -725,6 +729,8 @@ impl Default for Assistant {
             active_voice_thread_id: None,
             voice_completion_pending: false,
             voice_mode_open: false,
+            voice_gateway_url: secrets::load_secret(secrets::GPT_LIVE_GATEWAY_URL_SLOT).unwrap_or_default(),
+            voice_gateway_token_input: String::new(),
             #[cfg(target_os = "ios")]
             voice_session: None,
             summary_modal: None,
@@ -1562,9 +1568,19 @@ impl Editor {
         }
     }
 
-    /// Start a GPT-Live session using the OpenAI API key stored for the OpenAI
-    /// provider. ChatGPT OAuth is intentionally not reused: it authorizes
-    /// Responses API requests, not the Live audio endpoint.
+    /// Save a trusted gateway URL and bearer token. The OpenAI project API key
+    /// remains on that gateway and is never stored in the iOS app.
+    pub fn assistant_save_voice_gateway(&mut self, url: &str, token: &str) -> Result<(), String> {
+        voice::validate_gateway_url(url)?;
+        if token.trim().len() < 16 {
+            return Err("Gateway access token must contain at least 16 characters.".into());
+        }
+        secrets::save_secret(secrets::GPT_LIVE_GATEWAY_URL_SLOT, url.trim())?;
+        secrets::set_provider_key("gpt-live-gateway", token.trim())?;
+        self.assistant.voice_gateway_url = url.trim().to_string();
+        self.assistant.voice_gateway_token_input.clear();
+        Ok(())
+    }
     #[cfg(target_os = "ios")]
     pub fn assistant_start_voice_mode(&mut self) -> Result<(), String> {
         if self.assistant.voice_session.as_ref().is_some_and(|session| session.is_active()) {
@@ -1577,12 +1593,19 @@ impl Editor {
         self.assistant.voice_session = None;
         self.assistant.voice_commands.clear_pending();
         self.assistant.voice_replies.clear_pending();
-        let api_key = secrets::get_provider_key("openai").ok_or_else(|| {
-            "GPT-Live requires an OpenAI API key. Add one under Assistant Settings → Providers. ChatGPT OAuth cannot authenticate Live sessions.".to_string()
+        let gateway_url = self.assistant.voice_gateway_url.trim().to_string();
+        if gateway_url.is_empty() {
+            self.assistant.voice_mode_open = true;
+            return Err("Configure a trusted GPT-Live gateway URL and access token in Voice Mode first.".into());
+        }
+        let gateway_token = secrets::get_provider_key("gpt-live-gateway").ok_or_else(|| {
+            self.assistant.voice_mode_open = true;
+            "No GPT-Live gateway token is saved. Enter the gateway token in Voice Mode settings.".to_string()
         })?;
         let thread_id = self.assistant.active_thread_id.clone();
         let session = voice::VoiceSessionHandle::start(
-            api_key,
+            gateway_url,
+            gateway_token,
             thread_id,
             self.assistant.voice_commands.clone(),
             self.assistant.voice_replies.clone(),
