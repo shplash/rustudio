@@ -288,6 +288,14 @@ impl InboundCommandQueue {
             state.pending.clear();
         }
     }
+
+    /// Reset session-scoped deduplication when a Live session is closed.
+    pub fn clear_session(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.pending.clear();
+            state.seen.clear();
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -571,6 +579,15 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_voice_session_resets_deduplication_for_the_next_session() {
+        let queue = InboundCommandQueue::default();
+        queue.enqueue(command("same-id", "first session")).unwrap();
+        queue.clear_session();
+        queue.enqueue(command("same-id", "second session")).unwrap();
+        assert_eq!(queue.pop_front().unwrap().text, "second session");
+    }
+
+    #[test]
     fn clearing_pending_voice_commands_does_not_affect_already_popped_work() {
         let queue = InboundCommandQueue::default();
         queue.enqueue(command("active", "currently running")).unwrap();
@@ -645,7 +662,7 @@ impl VoiceSessionHandle {
             .name("rustudio-gpt-live".into())
             .spawn(move || {
                 let result = run_live_session(gateway_url, gateway_token, thread_id, commands, replies, stop_rx, worker_snapshot.clone());
-                worker_commands.clear_pending();
+                worker_commands.clear_session();
                 if let Err(error) = result {
                     update_voice_snapshot(&worker_snapshot, |state| {
                         state.status = VoiceSessionStatus::Failed(error);
@@ -660,7 +677,7 @@ impl VoiceSessionHandle {
     pub fn stop(&self) {
         // Pending utterances from a closed session must not leak into a later
         // session. A command already dispatched to the editor is untouched.
-        self.commands.clear_pending();
+        self.commands.clear_session();
         let _ = self.stop_tx.send(());
     }
 
