@@ -29,20 +29,24 @@ struct Config {
 }
 
 impl Config {
+    fn new(openai_api_key: String, gateway_token: String, bind: String) -> Result<Self, String> {
+        if openai_api_key.trim().is_empty() || gateway_token.trim().len() < 16 {
+            return Err("OpenAI key must be non-empty and gateway token must be at least 16 characters.".into());
+        }
+        if bind.trim().is_empty() {
+            return Err("RUSTUDIO_VOICE_GATEWAY_BIND cannot be empty.".into());
+        }
+        Ok(Self { bind, openai_api_key, gateway_token })
+    }
+
     fn from_env() -> Result<Self, String> {
         let openai_api_key = env::var("OPENAI_API_KEY")
             .map_err(|_| "OPENAI_API_KEY is required on the gateway server.".to_string())?;
         let gateway_token = env::var("RUSTUDIO_VOICE_GATEWAY_TOKEN")
             .map_err(|_| "RUSTUDIO_VOICE_GATEWAY_TOKEN is required.".to_string())?;
-        if openai_api_key.trim().is_empty() || gateway_token.trim().len() < 16 {
-            return Err("OpenAI key must be non-empty and gateway token must be at least 16 characters.".into());
-        }
-        Ok(Self {
-            bind: env::var("RUSTUDIO_VOICE_GATEWAY_BIND")
-                .unwrap_or_else(|_| "127.0.0.1:8787".into()),
-            openai_api_key,
-            gateway_token,
-        })
+        let bind = env::var("RUSTUDIO_VOICE_GATEWAY_BIND")
+            .unwrap_or_else(|_| "127.0.0.1:8787".into());
+        Self::new(openai_api_key, gateway_token, bind)
     }
 }
 
@@ -182,7 +186,10 @@ mod tests {
     }
 
     #[test]
-    fn config_requires_both_server_side_secrets() {
-        assert!(env::var("OPENAI_API_KEY").is_err() || env::var("RUSTUDIO_VOICE_GATEWAY_TOKEN").is_err() || Config::from_env().is_ok());
+    fn config_requires_both_server_side_secrets_and_valid_bind() {
+        assert!(Config::new(String::new(), "gateway-token-123456".into(), "127.0.0.1:8787".into()).is_err());
+        assert!(Config::new("sk-test".into(), "short".into(), "127.0.0.1:8787".into()).is_err());
+        assert!(Config::new("sk-test".into(), "gateway-token-123456".into(), "127.0.0.1:8787".into()).is_ok());
+        assert!(Config::new("sk-test".into(), "gateway-token-123456".into(), String::new()).is_err());
     }
 }
