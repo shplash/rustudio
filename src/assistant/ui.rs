@@ -2905,7 +2905,7 @@ impl Editor {
                         ui.label("Starting the voice session…");
                     }
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Xingchi GPT-6.1 Sol continues to run Studio tools and approvals. Voice interruptions never cancel an active Roblox task.").small().color(text_muted()));
+                    ui.label(RichText::new("The existing Rustudio agent loop keeps its active provider (Xingchi GPT-6.1 Sol), tools, approvals, history, and streaming. Voice interruptions never cancel an active Roblox task.").small().color(text_muted()));
                     ui.label(RichText::new("GPT-Live voice usage is billed separately to the OpenAI project configured on your trusted gateway.").small().color(text_muted()));
                     if voice_active {
                         if ui.button("Stop Voice Mode").clicked() {
