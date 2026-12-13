@@ -22,8 +22,8 @@ pub fn validate_gateway_url(raw: &str) -> Result<(), String> {
     {
         return Err("Unencrypted ws:// is allowed only for a loopback development gateway. Use wss:// for remote servers.".into());
     }
-    if !parsed.path().ends_with("/v1/live/sessions") {
-        return Err("GPT-Live gateway URL must end with /v1/live/sessions.".into());
+    if parsed.path() != "/v1/live/sessions" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("GPT-Live gateway URL must use the exact /v1/live/sessions path without query or fragment.".into());
     }
     Ok(())
 }
@@ -472,6 +472,8 @@ mod tests {
         assert!(validate_gateway_url("ws://voice.example.com/v1/live/sessions").is_err());
         assert!(validate_gateway_url("https://voice.example.com/v1/live/sessions").is_err());
         assert!(validate_gateway_url("wss://voice.example.com/").is_err());
+        assert!(validate_gateway_url("wss://voice.example.com/proxy/v1/live/sessions").is_err());
+        assert!(validate_gateway_url("wss://voice.example.com/v1/live/sessions?x=1").is_err());
     }
 
     #[test]
@@ -707,6 +709,19 @@ impl Drop for VoiceSessionHandle {
 }
 
 #[cfg(target_os = "ios")]
+fn append_bounded_transcript(target: &mut String, delta: &str) {
+    const MAX_CHARS: usize = 8_000;
+    target.push_str(delta);
+    if target.len() > MAX_CHARS {
+        let mut trim_to = target.len() - MAX_CHARS;
+        while !target.is_char_boundary(trim_to) {
+            trim_to += 1;
+        }
+        target.drain(..trim_to);
+    }
+}
+
+#[cfg(target_os = "ios")]
 fn update_voice_snapshot(
     snapshot: &std::sync::Arc<std::sync::Mutex<VoiceSessionSnapshot>>,
     update: impl FnOnce(&mut VoiceSessionSnapshot),
@@ -833,14 +848,14 @@ fn run_live_session(
                         }
                     }
                     LiveServerEvent::InputTranscriptDelta { start_ms, end_ms, delta } => {
-                        update_voice_snapshot(&snapshot, |state| state.user_transcript.push_str(&delta));
+                        update_voice_snapshot(&snapshot, |state| append_bounded_transcript(&mut state.user_transcript, &delta));
                         router.handle(
                             LiveServerEvent::InputTranscriptDelta { start_ms, end_ms, delta },
                             &commands,
                         )?;
                     }
                     LiveServerEvent::OutputTranscriptDelta { delta, .. } => {
-                        update_voice_snapshot(&snapshot, |state| state.assistant_transcript.push_str(&delta));
+                        update_voice_snapshot(&snapshot, |state| append_bounded_transcript(&mut state.assistant_transcript, &delta));
                     }
                     LiveServerEvent::DelegationCreated { delegation_id, target, offset_ms } => {
                         match router.handle(
