@@ -760,6 +760,23 @@ fn generate_host_uuid() -> Result<String, String> {
     ))
 }
 
+pub fn resolve_issued_client_id(
+    registered_client_id: &str,
+    callback_client_id: Option<&str>,
+) -> Result<String, String> {
+    if registered_client_id == "dynamic_agent_client" {
+        return callback_client_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "dynamic_agent_client")
+            .map(str::to_string)
+            .ok_or_else(|| "OpenAI did not return the issued client_id for first-time registration.".into());
+    }
+    if callback_client_id.is_some_and(|id| id != registered_client_id) {
+        return Err("OpenAI OAuth callback client_id did not match the saved registration.".into());
+    }
+    Ok(registered_client_id.to_string())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn is_supported_host_id(value: &str) -> bool {
     let value = value.trim();
@@ -1386,17 +1403,10 @@ fn run_native_pkce_flow(
     rustudio_core::ios_ffi::dismiss_auth_session();
 
     let callback = validate_callback_details(&callback_target, &redirect_uri, &challenge.state)?;
-    let issued_client_id = if client.client_id == "dynamic_agent_client" {
-        callback.client_id.as_deref()
-            .filter(|id| !id.is_empty() && *id != "dynamic_agent_client")
-            .ok_or_else(|| "OpenAI did not return the issued client_id for first-time registration.".to_string())?
-            .to_string()
-    } else {
-        if callback.client_id.as_deref().is_some_and(|id| id != client.client_id) {
-            return Err("OpenAI OAuth callback client_id did not match the saved registration.".into());
-        }
-        client.client_id.clone()
-    };
+    let issued_client_id = resolve_issued_client_id(
+        &client.client_id,
+        callback.client_id.as_deref(),
+    )?;
     let registered = RegisteredOAuthClient {
         issuer: discovery.issuer.clone(),
         client_id: issued_client_id.clone(),
@@ -1546,6 +1556,29 @@ mod tests {
         )
         .unwrap_err();
         assert!(denied.contains("access_denied"));
+    }
+
+    #[test]
+    fn first_registration_requires_the_callback_issued_client_id() {
+        assert_eq!(
+            resolve_issued_client_id("dynamic_agent_client", Some("oaiapp_issued")).unwrap(),
+            "oaiapp_issued"
+        );
+        assert!(resolve_issued_client_id("dynamic_agent_client", None).is_err());
+        assert!(resolve_issued_client_id("dynamic_agent_client", Some("dynamic_agent_client")).is_err());
+    }
+
+    #[test]
+    fn returning_registration_reuses_saved_client_id_and_rejects_mismatch() {
+        assert_eq!(
+            resolve_issued_client_id("oaiapp_saved", None).unwrap(),
+            "oaiapp_saved"
+        );
+        assert_eq!(
+            resolve_issued_client_id("oaiapp_saved", Some("oaiapp_saved")).unwrap(),
+            "oaiapp_saved"
+        );
+        assert!(resolve_issued_client_id("oaiapp_saved", Some("oaiapp_other")).is_err());
     }
 
     #[test]
