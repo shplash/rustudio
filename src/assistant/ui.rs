@@ -705,7 +705,6 @@ impl Editor {
         let mut switch_to_agent_and_implement = false;
         let mut compact_here_msg_id: Option<String> = None;
         let mut revert_compact_clicked = false;
-        let mut context_popup_act = ContextPopupAction::None;
 
         // When the panel height is very tight (e.g. mobile soft keyboard open in
         // landscape), hide redundant header/plan/footer chrome so the composer
@@ -2035,6 +2034,7 @@ impl Editor {
         input_max_h: f32,
         send_prompt: &mut Option<String>,
     ) {
+        let mut context_popup_act = ContextPopupAction::None;
         let busy = self.assistant.is_busy();
         let has_text = !self.assistant.input.trim().is_empty();
         let focus_id = ui.id().with("assistant_input_focused");
