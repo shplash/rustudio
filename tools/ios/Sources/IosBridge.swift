@@ -588,6 +588,23 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 }
 
+private final class RustudioVoiceStartResult {
+    private let lock = NSLock()
+    private var value: Int32 = -1
+
+    func set(_ next: Int32) {
+        lock.lock()
+        value = next
+        lock.unlock()
+    }
+
+    func get() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 /// Native UIKit/AVFoundation bridge called from Rust (`crates/rustudio-core/src/ios_ffi.rs`).
 private final class RustudioIosBridge: NSObject {
     static let shared = RustudioIosBridge()
@@ -625,6 +642,17 @@ private final class RustudioIosBridge: NSObject {
     private var activeAuthSafariVC: SFSafariViewController?
     private var pickSequence: UInt64 = 0
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+
+    // Dedicated low-latency audio path for GPT-Live. Captured chunks are
+    // bounded and drained by the Rust WebSocket worker; audio callbacks never
+    // call into egui or block on network I/O.
+    private let voiceAudioQueueLock = NSLock()
+    private var voiceAudioChunks: [String] = []
+    private var voiceEngine: AVAudioEngine?
+    private var voicePlayer: AVAudioPlayerNode?
+    private var voiceConverter: AVAudioConverter?
+    private var voicePcmFormat: AVAudioFormat?
+    private var voiceAudioActive = false
 
     func install() {
         // Keep `RustudioAppDelegate` linked and registered with the ObjC runtime
@@ -778,9 +806,185 @@ private final class RustudioIosBridge: NSObject {
         }
     }
 
+    func startVoiceCapture() -> Int32 {
+        // This synchronous FFI is called only from the Live worker, never the
+        // main/UI thread. Permission UI and AVAudioEngine setup stay on main.
+        if Thread.isMainThread { return -5 }
+        let semaphore = DispatchSemaphore(value: 0)
+        let result = RustudioVoiceStartResult()
+        DispatchQueue.main.async {
+            AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                DispatchQueue.main.async {
+                    guard granted else {
+                        result.set(-2)
+                        semaphore.signal()
+                        return
+                    }
+                    do {
+                        try self.startVoiceCaptureOnMain()
+                        result.set(0)
+                    } catch {
+                        NSLog("[RustudioVoice] Audio startup failed: %@", error.localizedDescription)
+                        result.set(-3)
+                    }
+                    semaphore.signal()
+                }
+            }
+        }
+        guard semaphore.wait(timeout: .now() + 40) == .success else { return -4 }
+        return result.get()
+    }
+
+    private func startVoiceCaptureOnMain() throws {
+        guard Thread.isMainThread else {
+            throw NSError(domain: "RustudioVoice", code: 1, userInfo: [NSLocalizedDescriptionKey: "Audio setup must run on the main thread."])
+        }
+        if voiceAudioActive { return }
+
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+        try session.setActive(true)
+
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        // Enable the system voice-processing path for echo cancellation and
+        // acoustic feedback control while GPT-Live is playing and listening.
+        try? input.setVoiceProcessingEnabled(true)
+        let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true),
+              let converter = AVAudioConverter(from: inputFormat, to: pcmFormat) else {
+            throw NSError(domain: "RustudioVoice", code: 2, userInfo: [NSLocalizedDescriptionKey: "The microphone audio format could not be initialized."])
+        }
+
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: pcmFormat)
+
+        voiceAudioQueueLock.lock()
+        voiceAudioChunks.removeAll(keepingCapacity: true)
+        voiceAudioQueueLock.unlock()
+
+        voiceEngine = engine
+        voicePlayer = player
+        voiceConverter = converter
+        voicePcmFormat = pcmFormat
+        voiceAudioActive = true
+
+        input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+            self?.convertAndQueueVoiceAudio(buffer, converter: converter, outputFormat: pcmFormat)
+        }
+
+        do {
+            try engine.start()
+            player.play()
+        } catch {
+            input.removeTap(onBus: 0)
+            voiceAudioActive = false
+            voiceEngine = nil
+            voicePlayer = nil
+            voiceConverter = nil
+            voicePcmFormat = nil
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            configureAudioSession()
+            throw error
+        }
+    }
+
+    private func convertAndQueueVoiceAudio(
+        _ input: AVAudioPCMBuffer,
+        converter: AVAudioConverter,
+        outputFormat: AVAudioFormat
+    ) {
+        guard input.frameLength > 0, input.format.sampleRate > 0 else { return }
+        let ratio = outputFormat.sampleRate / input.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(input.frameLength) * ratio + 64)
+        guard let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: max(capacity, 64)) else { return }
+
+        var suppliedInput = false
+        var conversionError: NSError?
+        let status = converter.convert(to: converted, error: &conversionError) { _, inputStatus in
+            if suppliedInput {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            suppliedInput = true
+            inputStatus.pointee = .haveData
+            return input
+        }
+        guard status != .error, converted.frameLength > 0,
+              let samples = converted.int16ChannelData?.pointee else { return }
+
+        let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
+        let pcm = Data(bytes: samples, count: byteCount)
+        let encoded = pcm.base64EncodedString()
+        voiceAudioQueueLock.lock()
+        if voiceAudioChunks.count >= 32 {
+            voiceAudioChunks.removeFirst()
+        }
+        voiceAudioChunks.append(encoded)
+        voiceAudioQueueLock.unlock()
+    }
+
+    func popVoiceAudioChunk() -> String? {
+        voiceAudioQueueLock.lock()
+        defer { voiceAudioQueueLock.unlock() }
+        guard !voiceAudioChunks.isEmpty else { return nil }
+        return voiceAudioChunks.removeFirst()
+    }
+
+    func playVoiceAudio(_ pcm: Data) {
+        guard pcm.count >= 2, pcm.count.isMultiple(of: 2) else { return }
+        // Keep AVAudioEngine/AVAudioPlayerNode access on main. Dispatch preserves
+        // chunk order while the WebSocket worker remains free to receive events.
+        DispatchQueue.main.async {
+            guard let player = self.voicePlayer, let format = self.voicePcmFormat else { return }
+            let frames = pcm.count / MemoryLayout<Int16>.size
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+                  let destination = buffer.int16ChannelData?.pointee else { return }
+            buffer.frameLength = AVAudioFrameCount(frames)
+            pcm.withUnsafeBytes { raw in
+                if let source = raw.bindMemory(to: Int16.self).baseAddress {
+                    destination.update(from: source, count: frames)
+                }
+            }
+            player.scheduleBuffer(buffer, completionHandler: nil)
+            if !player.isPlaying { player.play() }
+        }
+    }
+
+    func stopVoiceCapture() {
+        let stop = {
+            if let engine = self.voiceEngine {
+                engine.inputNode.removeTap(onBus: 0)
+                self.voicePlayer?.stop()
+                engine.stop()
+            }
+            self.voiceEngine = nil
+            self.voicePlayer = nil
+            self.voiceConverter = nil
+            self.voicePcmFormat = nil
+            self.voiceAudioActive = false
+            self.voiceAudioQueueLock.lock()
+            self.voiceAudioChunks.removeAll()
+            self.voiceAudioQueueLock.unlock()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            self.configureAudioSession()
+        }
+        if Thread.isMainThread {
+            stop()
+        } else {
+            DispatchQueue.main.sync(execute: stop)
+        }
+    }
+
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        if voiceAudioActive {
+            try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+        } else {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
         try? session.setActive(true)
     }
 
@@ -2323,6 +2527,27 @@ public func rustudio_ios_free_str(_ ptr: UnsafeMutablePointer<CChar>?) {
     if let ptr {
         free(ptr)
     }
+}
+
+@_cdecl("rustudio_ios_voice_start_capture")
+public func rustudio_ios_voice_start_capture() -> Int32 {
+    RustudioIosBridge.shared.startVoiceCapture()
+}
+
+@_cdecl("rustudio_ios_voice_pop_audio_chunk")
+public func rustudio_ios_voice_pop_audio_chunk() -> UnsafeMutablePointer<CChar>? {
+    dupCString(RustudioIosBridge.shared.popVoiceAudioChunk())
+}
+
+@_cdecl("rustudio_ios_voice_play_audio")
+public func rustudio_ios_voice_play_audio(_ bytes: UnsafePointer<UInt8>?, _ length: UInt32) {
+    guard let bytes, length > 0 else { return }
+    RustudioIosBridge.shared.playVoiceAudio(Data(bytes: bytes, count: Int(length)))
+}
+
+@_cdecl("rustudio_ios_voice_stop_capture")
+public func rustudio_ios_voice_stop_capture() {
+    RustudioIosBridge.shared.stopVoiceCapture()
 }
 
 @_cdecl("rustudio_ios_safe_insets")

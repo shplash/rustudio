@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 pub const OAUTH_OPENAI_SESSION_SLOT: &str = "assistant-oauth-openai-session";
 pub const OAUTH_OPENAI_CLIENT_SLOT: &str = "assistant-oauth-openai-client";
+pub const OAUTH_OPENAI_HOST_SLOT: &str = "assistant-oauth-openai-host";
+pub const GPT_LIVE_GATEWAY_URL_SLOT: &str = "assistant-gpt-live-gateway-url";
 
 const RESERVED_HEADER_NAMES: &[&str] = &[
     "authorization",

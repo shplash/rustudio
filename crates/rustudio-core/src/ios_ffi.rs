@@ -9,6 +9,10 @@ use std::path::PathBuf;
 
 unsafe extern "C" {
     fn rustudio_ios_free_str(ptr: *mut c_char);
+    fn rustudio_ios_voice_start_capture() -> i32;
+    fn rustudio_ios_voice_pop_audio_chunk() -> *mut c_char;
+    fn rustudio_ios_voice_play_audio(bytes: *const u8, length: u32);
+    fn rustudio_ios_voice_stop_capture();
 
     fn rustudio_ios_safe_insets(out_ltrb: *mut f32);
     fn rustudio_ios_ime_height() -> f32;
@@ -73,6 +77,37 @@ fn take_owned_string(ptr: *mut c_char) -> Option<String> {
 
 fn to_cstring(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_else(|_| CString::new("").unwrap())
+}
+
+/// Starts native microphone capture for GPT-Live. The permission prompt is
+/// presented by the Swift bridge; this call must run on a worker thread.
+pub fn voice_start_capture() -> Result<(), String> {
+    match unsafe { rustudio_ios_voice_start_capture() } {
+        0 => Ok(()),
+        -2 => Err("Microphone permission was denied. Enable it in iOS Settings to use Voice Mode.".into()),
+        -3 => Err("iOS could not initialize the microphone audio engine.".into()),
+        -4 => Err("Timed out waiting for microphone permission.".into()),
+        -5 => Err("Microphone capture cannot be started on the UI thread.".into()),
+        code => Err(format!("Native microphone startup failed ({code}).")),
+    }
+}
+
+/// Pop one base64-encoded raw PCM16/24 kHz microphone chunk.
+pub fn voice_pop_audio_chunk() -> Option<String> {
+    take_owned_string(unsafe { rustudio_ios_voice_pop_audio_chunk() })
+}
+
+/// Queue one raw PCM16/24 kHz output chunk for native speaker playback.
+pub fn voice_play_audio(pcm16: &[u8]) {
+    if pcm16.is_empty() || pcm16.len() > u32::MAX as usize {
+        return;
+    }
+    unsafe { rustudio_ios_voice_play_audio(pcm16.as_ptr(), pcm16.len() as u32) };
+}
+
+/// Stops microphone capture and restores Rustudio's normal playback audio session.
+pub fn voice_stop_capture() {
+    unsafe { rustudio_ios_voice_stop_capture() };
 }
 
 pub fn safe_insets_dp() -> [f32; 4] {

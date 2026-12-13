@@ -1585,6 +1585,29 @@ impl Editor {
         let mut toggle_auto: Option<bool> = None;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Overflow menu button (⋯)
+            #[cfg(target_os = "ios")]
+            {
+                let voice_active = self.assistant_voice_mode_active();
+                let voice_icon = if voice_active { "microphone-off" } else { "microphone" };
+                let voice_color = if voice_active { OK_GREEN } else { text_muted() };
+                let voice_resp = icon_btn(
+                    ui,
+                    voice_icon,
+                    16.0,
+                    26.0,
+                    voice_color,
+                    if voice_active { "Stop Voice Mode" } else { "Start Voice Mode" },
+                );
+                if voice_resp.clicked() {
+                    if voice_active {
+                        self.assistant_stop_voice_mode();
+                        self.assistant.voice_mode_open = true;
+                    } else if let Err(error) = self.assistant_start_voice_mode() {
+                        self.assistant.last_error = Some(error);
+                    }
+                }
+            }
+
             let more_resp = icon_btn(ui, "dots", 16.0, 26.0, text_muted(), "Assistant options");
             if more_resp.clicked() {
                 self.assistant.refresh_quota();
@@ -2813,6 +2836,102 @@ impl Editor {
                 ContextPopupAction::CompactNow => self.assistant_trigger_manual_compact(None),
                 ContextPopupAction::RevertCompact => self.assistant_revert_last_compact(),
                 ContextPopupAction::None => {}
+            }
+        }
+
+        #[cfg(target_os = "ios")]
+        if self.assistant.voice_mode_open {
+            let snapshot = self.assistant_voice_mode_snapshot();
+            let mut open = self.assistant.voice_mode_open;
+            let mut stop_requested = false;
+            let mut start_requested = false;
+            let mut save_gateway = false;
+            let voice_active = self.assistant_voice_mode_active();
+            let gateway_token_saved = super::secrets::has_provider_key("gpt-live-gateway");
+            egui::Window::new("Voice Mode")
+                .default_width(360.0)
+                .resizable(true)
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label(RichText::new("GPT-Live voice conversation").strong());
+                    ui.collapsing("Trusted gateway settings", |ui| {
+                        ui.label(RichText::new("Gateway WebSocket URL").small().color(text_muted()));
+                        ui.text_edit_singleline(&mut self.assistant.voice_gateway_url);
+                        ui.label(RichText::new("Gateway access token").small().color(text_muted()));
+                        ui.add(egui::TextEdit::singleline(&mut self.assistant.voice_gateway_token_input).password(true));
+                        ui.label(RichText::new(if gateway_token_saved { "A gateway token is saved in iOS Keychain." } else { "No gateway token saved." }).small().color(text_muted()));
+                        if ui.button("Save gateway settings").clicked() {
+                            save_gateway = true;
+                        }
+                        ui.label(RichText::new("The gateway must hold your OpenAI project key. Never paste that key into Rustudio's gateway-token field. Remote gateways must use wss://.").small().color(text_muted()));
+                    });
+                    if let Some(error) = &self.assistant.last_error {
+                        ui.colored_label(theme::error(), error);
+                    }
+                    if let Some(snapshot) = &snapshot {
+                        match &snapshot.status {
+                            super::voice::VoiceSessionStatus::Connecting => {
+                                ui.label("Connecting to GPT-Live…");
+                            }
+                            super::voice::VoiceSessionStatus::Listening { session_id } => {
+                                ui.colored_label(OK_GREEN, "Listening and speaking");
+                                ui.label(RichText::new(format!("Session: {session_id}")).small().color(text_muted()));
+                            }
+                            super::voice::VoiceSessionStatus::Closing => {
+                                ui.label("Closing session and finalizing usage…");
+                            }
+                            super::voice::VoiceSessionStatus::Closed => {
+                                ui.label("Voice session closed.");
+                            }
+                            super::voice::VoiceSessionStatus::Failed(error) => {
+                                ui.colored_label(theme::error(), error);
+                            }
+                        }
+                        if !snapshot.user_transcript.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("You").strong().size(11.0));
+                            ui.add(egui::Label::new(&snapshot.user_transcript).wrap());
+                        }
+                        if !snapshot.assistant_transcript.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("GPT-Live").strong().size(11.0));
+                            ui.add(egui::Label::new(&snapshot.assistant_transcript).wrap());
+                        }
+                        if let Some(seconds) = snapshot.usage_seconds {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(format!("Final session usage: {seconds:.1}s")).small().color(text_muted()));
+                        }
+                    } else {
+                        ui.label("Starting the voice session…");
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("The existing Rustudio agent loop keeps its active provider (Xingchi GPT-6.1 Sol), tools, approvals, history, and streaming. Voice interruptions never cancel an active Roblox task.").small().color(text_muted()));
+                    ui.label(RichText::new("GPT-Live voice usage is billed separately to the OpenAI project configured on your trusted gateway.").small().color(text_muted()));
+                    if voice_active {
+                        if ui.button("Stop Voice Mode").clicked() {
+                            stop_requested = true;
+                        }
+                    } else if ui.button("Start Voice Mode").clicked() {
+                        start_requested = true;
+                    }
+                });
+            self.assistant.voice_mode_open = open;
+            if save_gateway {
+                let url = self.assistant.voice_gateway_url.clone();
+                let token = self.assistant.voice_gateway_token_input.clone();
+                match self.assistant_save_voice_gateway(&url, &token) {
+                    Ok(()) => self.assistant.last_error = None,
+                    Err(error) => self.assistant.last_error = Some(error),
+                }
+            }
+            if start_requested {
+                match self.assistant_start_voice_mode() {
+                    Ok(()) => self.assistant.last_error = None,
+                    Err(error) => self.assistant.last_error = Some(error),
+                }
+            }
+            if stop_requested || !open {
+                self.assistant_stop_voice_mode();
             }
         }
     }

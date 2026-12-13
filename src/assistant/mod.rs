@@ -16,6 +16,7 @@ pub mod secrets;
 pub mod thinking;
 pub mod tools;
 pub mod ui;
+pub mod voice;
 
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
@@ -653,6 +654,22 @@ pub struct Assistant {
     pub hub_tab: HubTab,
     pub hub_draft: HubUiDraft,
     pub oauth: oauth::OAuthUiState,
+    /// Thread-safe ingress for finalized GPT-Live transcripts.
+    pub voice_commands: voice::InboundCommandQueue,
+    /// Results returned to the active GPT-Live delegation session.
+    pub voice_replies: voice::OutboundReplyQueue,
+    /// Delegation currently being serviced by the existing editor agent loop.
+    pub active_voice_delegation_id: Option<String>,
+    pub active_voice_thread_id: Option<String>,
+    pub voice_completion_pending: bool,
+    /// Whether the dedicated Voice Mode window is visible.
+    pub voice_mode_open: bool,
+    /// Trusted server URL; the gateway, not this iOS app, holds the OpenAI key.
+    pub voice_gateway_url: String,
+    /// Transient form field. The saved gateway token lives in Keychain.
+    pub voice_gateway_token_input: String,
+    #[cfg(target_os = "ios")]
+    pub voice_session: Option<voice::VoiceSessionHandle>,
     pub summary_modal: Option<CompactMarker>,
     pub compaction: Option<ActiveCompaction>,
     pub compaction_notice: Option<(String, bool)>,
@@ -706,6 +723,16 @@ impl Default for Assistant {
             hub_tab: HubTab::Model,
             hub_draft: HubUiDraft::default(),
             oauth: oauth::OAuthUiState::default(),
+            voice_commands: voice::InboundCommandQueue::default(),
+            voice_replies: voice::OutboundReplyQueue::default(),
+            active_voice_delegation_id: None,
+            active_voice_thread_id: None,
+            voice_completion_pending: false,
+            voice_mode_open: false,
+            voice_gateway_url: secrets::load_secret(secrets::GPT_LIVE_GATEWAY_URL_SLOT).unwrap_or_default(),
+            voice_gateway_token_input: String::new(),
+            #[cfg(target_os = "ios")]
+            voice_session: None,
             summary_modal: None,
             compaction: None,
             compaction_notice: None,
@@ -1014,6 +1041,15 @@ impl Assistant {
     }
 
     pub fn cancel_active(&mut self) {
+        if let Some(delegation_id) = self.active_voice_delegation_id.take() {
+            let _ = self.voice_replies.push(voice::VoiceReply {
+                delegation_id,
+                status: voice::VoiceReplyStatus::Cancelled,
+                text: "The backend task was cancelled before completion.".into(),
+            });
+        }
+        self.active_voice_thread_id = None;
+        self.voice_completion_pending = false;
         if let Some(flag) = self.byok_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -1423,6 +1459,78 @@ impl Editor {
         // Advance queued tool calls or fire follow-up conversation turn.
         self.assistant_advance_tool_queue();
 
+        // Deliver a completed Sol turn to its originating GPT-Live delegation.
+        // This happens only after tool execution/approval has fully settled.
+        if self.assistant.voice_completion_pending && !self.assistant.is_busy() {
+            self.assistant.voice_completion_pending = false;
+            if let (Some(delegation_id), Some(thread_id)) = (
+                self.assistant.active_voice_delegation_id.take(),
+                self.assistant.active_voice_thread_id.take(),
+            ) {
+                let answer = self.assistant.threads.iter()
+                    .find(|thread| thread.id == thread_id)
+                    .and_then(|thread| thread.messages.iter().rev()
+                        .find(|message| message.role == "assistant"))
+                    .map(|message| message.text.trim().to_string())
+                    .filter(|text| !text.is_empty());
+                if let Some(text) = answer {
+                    let _ = self.assistant.voice_replies.push(voice::VoiceReply {
+                        delegation_id,
+                        status: voice::VoiceReplyStatus::Completed,
+                        text,
+                    });
+                }
+            }
+        }
+
+        // A voice delegation must always receive a terminal outcome. If the
+        // agent could not start, returned an incomplete response, or failed after
+        // retries, report that fact instead of leaving the Live delegation open.
+        if !self.assistant.is_busy()
+            && !self.assistant.voice_completion_pending
+            && self.assistant.active_voice_delegation_id.is_some()
+        {
+            if let Some(delegation_id) = self.assistant.active_voice_delegation_id.take() {
+                self.assistant.active_voice_thread_id = None;
+                let detail = self.assistant.last_error.clone()
+                    .unwrap_or_else(|| "The backend turn ended without a confirmed completion event.".into());
+                let _ = self.assistant.voice_replies.push(voice::VoiceReply {
+                    delegation_id,
+                    status: voice::VoiceReplyStatus::Failed,
+                    text: detail,
+                });
+            }
+        }
+
+        // Voice transcripts are serialized onto the editor thread. Never pass a
+        // voice interruption into cancel_active(): a Play/test/tool operation
+        // keeps running, and the next utterance waits until the agent is idle.
+        #[cfg(target_os = "ios")]
+        {
+            let voice_session_listening = self.assistant.voice_session.as_ref()
+                .is_some_and(|session| session.is_listening());
+            if !self.assistant.is_busy()
+                && self.assistant.active_voice_delegation_id.is_none()
+                && voice_session_listening
+            {
+                if let Some(command) = self.assistant.voice_commands.pop_front() {
+                    if command.thread_id == self.assistant.active_thread_id {
+                        let delegation_id = command.delegation_id;
+                        let thread_id = command.thread_id;
+                        self.assistant_send_user_message(command.text);
+                        self.assistant.active_voice_delegation_id = delegation_id;
+                        self.assistant.active_voice_thread_id = Some(thread_id);
+                        self.assistant.voice_completion_pending = false;
+                    } else {
+                        self.assistant.last_error = Some(
+                            "A queued voice request was discarded because its conversation changed."
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+
         // Keep redrawing smoothly while streaming, compacting, authenticating, or discovering models.
         if self.assistant.is_busy()
             || self.assistant.oauth.in_progress
@@ -1466,6 +1574,104 @@ impl Editor {
         {
             wasm_bindgen_futures::spawn_local(run_web_worker(session, cmd_rx, evt_tx, ctx));
         }
+    }
+
+    /// Save a trusted gateway URL and bearer token. The OpenAI project API key
+    /// remains on that gateway and is never stored in the iOS app.
+    pub fn assistant_save_voice_gateway(&mut self, url: &str, token: &str) -> Result<(), String> {
+        voice::validate_gateway_url(url)?;
+        if token.trim().len() < 16 {
+            return Err("Gateway access token must contain at least 16 characters.".into());
+        }
+        secrets::save_secret(secrets::GPT_LIVE_GATEWAY_URL_SLOT, url.trim())?;
+        secrets::set_provider_key("gpt-live-gateway", token.trim())?;
+        self.assistant.voice_gateway_url = url.trim().to_string();
+        self.assistant.voice_gateway_token_input.clear();
+        Ok(())
+    }
+    #[cfg(target_os = "ios")]
+    pub fn assistant_start_voice_mode(&mut self) -> Result<(), String> {
+        self.assistant.voice_mode_open = true;
+        if self.assistant.voice_session.as_ref().is_some_and(|session| session.is_active()) {
+            self.assistant.voice_mode_open = true;
+            return Ok(());
+        }
+        if self.assistant.active_voice_delegation_id.is_some() {
+            return Err("A Roblox task from the previous voice session is still running. It has not been cancelled; wait for it to finish before starting another voice session.".into());
+        }
+        self.assistant.voice_session = None;
+        self.assistant.voice_commands.clear_session();
+        self.assistant.voice_replies.clear_pending();
+        let gateway_url = self.assistant.voice_gateway_url.trim().to_string();
+        if gateway_url.is_empty() {
+            self.assistant.voice_mode_open = true;
+            return Err("Configure a trusted GPT-Live gateway URL and access token in Voice Mode first.".into());
+        }
+        let gateway_token = secrets::get_provider_key("gpt-live-gateway").ok_or_else(|| {
+            self.assistant.voice_mode_open = true;
+            "No GPT-Live gateway token is saved. Enter the gateway token in Voice Mode settings.".to_string()
+        })?;
+        let thread_id = self.assistant.active_thread_id.clone();
+        let session = voice::VoiceSessionHandle::start(
+            gateway_url,
+            gateway_token,
+            thread_id,
+            self.assistant.voice_commands.clone(),
+            self.assistant.voice_replies.clone(),
+        )?;
+        self.assistant.voice_session = Some(session);
+        self.assistant.voice_mode_open = true;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn assistant_start_voice_mode(&mut self) -> Result<(), String> {
+        Err("Voice Mode is currently available only in the native iOS app.".into())
+    }
+
+    pub fn assistant_stop_voice_mode(&mut self) {
+        #[cfg(target_os = "ios")]
+        if let Some(session) = self.assistant.voice_session.as_ref() {
+            session.stop();
+        }
+    }
+
+    pub fn assistant_voice_mode_active(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            self.assistant.voice_session.as_ref().is_some_and(|session| session.is_active())
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn assistant_voice_mode_snapshot(&self) -> Option<voice::VoiceSessionSnapshot> {
+        self.assistant.voice_session.as_ref().map(|session| session.snapshot())
+    }
+
+    /// Queue a finalized GPT-Live transcript for the active thread. This method
+    /// is safe to call from a network/audio worker because it only touches the
+    /// thread-safe queue; all editor state changes happen inside assistant_tick.
+    pub fn assistant_enqueue_voice_command(
+        &self,
+        id: String,
+        text: String,
+        delegation_id: Option<String>,
+    ) -> Result<(), String> {
+        self.assistant.voice_commands.enqueue(voice::VoiceCommand {
+            id,
+            thread_id: self.assistant.active_thread_id.clone(),
+            text,
+            delegation_id,
+        })
+    }
+
+    /// Returns a producer handle for native voice-session workers.
+    pub fn assistant_voice_command_queue(&self) -> voice::InboundCommandQueue {
+        self.assistant.voice_commands.clone()
     }
 
     /// Sends a new user prompt in the active thread.
@@ -2848,6 +3054,18 @@ impl Editor {
                 }
             }
             StreamEvent::MessageStop => {
+                let has_tool_calls = self.assistant.threads.iter()
+                    .find(|thread| thread.id == thread_id)
+                    .and_then(|thread| thread.messages.get(msg_index))
+                    .is_some_and(|message| !message.tool_calls.is_empty());
+                if self.assistant.active_voice_delegation_id.is_some()
+                    && !has_tool_calls
+                    && stream.stop_reason.as_deref().is_some_and(|reason| {
+                        matches!(reason, "message_end" | "end_turn" | "stop")
+                    })
+                {
+                    self.assistant.voice_completion_pending = true;
+                }
                 finish_turn = true;
             }
             StreamEvent::Error { code, message } => {
