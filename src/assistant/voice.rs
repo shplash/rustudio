@@ -40,7 +40,7 @@ pub fn session_start_event(event_id: &str) -> JsonValue {
         "event_id": event_id,
         "session": {
             "model": GPT_LIVE_MODEL,
-            "instructions": "You are Rustudio's spoken interface. Listen naturally, acknowledge briefly, and delegate any request that needs Roblox Studio inspection, coding, tool use, or project changes to the client backend. Do not execute Roblox tools yourself. Do not claim a task is complete until the client backend returns a completed result. A user interruption may stop your speech, but it does not cancel backend work.",
+            "instructions": "You are Rustudio's spoken interface and audio transport, not its reasoning or coding agent. Listen naturally and acknowledge briefly. Delegate all substantive reasoning, planning, coding, Roblox Studio inspection, tool use, approvals, and project changes to the existing Rustudio client agent loop. That loop retains the active conversation, provider selection, tools, approvals, history, and streaming; Xingchi GPT-6.1 Sol remains the reasoning and coding model for this project. Never execute Roblox tools yourself or change the backend provider. Do not claim a task is complete until the client backend returns a completed result. A user interruption may stop your speech, but it must never cancel or restart an in-flight backend task; queue the next request.",
             "audio": {
                 "format": { "type": "audio/pcm", "rate": GPT_LIVE_SAMPLE_RATE },
                 "output": { "voice": GPT_LIVE_VOICE }
