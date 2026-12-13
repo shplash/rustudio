@@ -239,6 +239,14 @@ impl InboundCommandQueue {
     pub fn pending_len(&self) -> usize {
         self.state.lock().map(|state| state.pending.len()).unwrap_or(0)
     }
+
+    /// Discard commands that have not yet reached the editor. A currently
+    /// running agent turn has already been popped and is deliberately unaffected.
+    pub fn clear_pending(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.pending.clear();
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +345,12 @@ impl OutboundReplyQueue {
 
     pub fn pending_len(&self) -> usize {
         self.state.lock().map(|state| state.pending.len()).unwrap_or(0)
+    }
+
+    pub fn clear_pending(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.pending.clear();
+        }
     }
 }
 
@@ -519,6 +533,7 @@ pub struct VoiceSessionSnapshot {
 pub struct VoiceSessionHandle {
     stop_tx: std::sync::mpsc::Sender<()>,
     snapshot: std::sync::Arc<std::sync::Mutex<VoiceSessionSnapshot>>,
+    commands: InboundCommandQueue,
 }
 
 #[cfg(target_os = "ios")]
@@ -539,10 +554,12 @@ impl VoiceSessionHandle {
             assistant_transcript: String::new(),
         }));
         let worker_snapshot = snapshot.clone();
+        let worker_commands = commands.clone();
         std::thread::Builder::new()
             .name("rustudio-gpt-live".into())
             .spawn(move || {
                 let result = run_live_session(api_key, thread_id, commands, replies, stop_rx, worker_snapshot.clone());
+                worker_commands.clear_pending();
                 if let Err(error) = result {
                     update_voice_snapshot(&worker_snapshot, |state| {
                         state.status = VoiceSessionStatus::Failed(error);
@@ -551,10 +568,13 @@ impl VoiceSessionHandle {
                 rustudio_core::ios_ffi::voice_stop_capture();
             })
             .map_err(|error| format!("Could not start GPT-Live worker: {error}"))?;
-        Ok(Self { stop_tx, snapshot })
+        Ok(Self { stop_tx, snapshot, commands: worker_commands })
     }
 
     pub fn stop(&self) {
+        // Pending utterances from a closed session must not leak into a later
+        // session. A command already dispatched to the editor is untouched.
+        self.commands.clear_pending();
         let _ = self.stop_tx.send(());
     }
 
