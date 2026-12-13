@@ -1583,6 +1583,7 @@ impl Editor {
     }
     #[cfg(target_os = "ios")]
     pub fn assistant_start_voice_mode(&mut self) -> Result<(), String> {
+        self.assistant.voice_mode_open = true;
         if self.assistant.voice_session.as_ref().is_some_and(|session| session.is_active()) {
             self.assistant.voice_mode_open = true;
             return Ok(());
