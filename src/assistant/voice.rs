@@ -88,6 +88,20 @@ pub fn split_commentary_chunks(content: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
     for word in content.split_whitespace() {
+        if word.len() > MAX_CHARS {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            let mut piece = String::new();
+            for character in word.chars() {
+                if piece.len() + character.len_utf8() > MAX_CHARS {
+                    chunks.push(std::mem::take(&mut piece));
+                }
+                piece.push(character);
+            }
+            current = piece;
+            continue;
+        }
         if !current.is_empty() && current.len() + word.len() + 1 > MAX_CHARS {
             chunks.push(std::mem::take(&mut current));
         }
@@ -502,6 +516,14 @@ mod tests {
         let chunks = split_commentary_chunks(&source);
         assert!(chunks.iter().all(|chunk| chunk.len() <= 1400));
         assert!(chunks.join(" ").ends_with("finish"));
+    }
+
+    #[test]
+    fn commentary_chunker_splits_unbroken_payloads() {
+        let source = "x".repeat(4_000);
+        let chunks = split_commentary_chunks(&source);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 1400));
+        assert_eq!(chunks.concat(), source);
     }
 
     #[test]
