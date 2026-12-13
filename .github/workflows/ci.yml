@@ -47,6 +47,11 @@ jobs:
         run: |
           cargo check --workspace --all-targets --locked
           cargo test --test ui_glyphs --locked
+      - name: Format and test GPT-Live gateway
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --manifest-path tools/gpt-live-gateway/Cargo.toml -- --check
+          cargo test --manifest-path tools/gpt-live-gateway/Cargo.toml
       # Windows runs the full workspace test suite directly (avoids double metadata pass).
       - if: runner.os != 'Linux'
         run: cargo test --workspace --locked
@@ -61,6 +66,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+
+  # Compile the native iOS target and Swift bridge as a Simulator .app on PRs.
+  # This deliberately does NOT create an IPA or a production device build.
+  ios-simulator-check:
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 50
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build iOS Simulator app (no IPA)
+        run: tools/ios/bundle.sh --sim
 
   # macOS Intel (slow 3-core VM): runs on main pushes only so PRs aren't blocked ~50 min.
   macos-intel:
