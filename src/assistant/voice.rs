@@ -117,7 +117,7 @@ pub fn split_commentary_chunks(content: &str) -> Vec<String> {
 }
 
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LiveServerEvent {
     SessionStarted { session_id: String },
     InputTranscriptDelta { start_ms: u64, end_ms: u64, delta: String },
