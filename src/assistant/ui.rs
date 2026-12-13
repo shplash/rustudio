@@ -2897,6 +2897,10 @@ impl Editor {
                             ui.label(RichText::new("GPT-Live").strong().size(11.0));
                             ui.add(egui::Label::new(&snapshot.assistant_transcript).wrap());
                         }
+                        if let Some(seconds) = snapshot.usage_seconds {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(format!("Final session usage: {seconds:.1}s")).small().color(text_muted()));
+                        }
                     } else {
                         ui.label("Starting the voice session…");
                     }
