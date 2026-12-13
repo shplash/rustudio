@@ -742,6 +742,10 @@ impl VoiceSessionHandle {
             VoiceSessionStatus::Connecting | VoiceSessionStatus::Listening { .. } | VoiceSessionStatus::Closing
         )
     }
+
+    pub fn is_listening(&self) -> bool {
+        matches!(self.snapshot().status, VoiceSessionStatus::Listening { .. })
+    }
 }
 
 #[cfg(target_os = "ios")]
