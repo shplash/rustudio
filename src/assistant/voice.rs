@@ -81,6 +81,27 @@ pub fn commentary_append_event(event_id: &str, delegation_id: &str, content: &st
 pub fn session_close_event(event_id: &str) -> JsonValue {
     json!({ "type": "session.close", "event_id": event_id })
 }
+/// Keep commentary below the API's 500-token per-event limit. A conservative
+/// character bound avoids requiring a tokenizer in the iOS binary.
+pub fn split_commentary_chunks(content: &str) -> Vec<String> {
+    const MAX_CHARS: usize = 1400;
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for word in content.split_whitespace() {
+        if !current.is_empty() && current.len() + word.len() + 1 > MAX_CHARS {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveServerEvent {
@@ -89,7 +110,7 @@ pub enum LiveServerEvent {
     OutputTranscriptDelta { start_ms: u64, end_ms: u64, delta: String },
     DelegationCreated { delegation_id: String, target: String, offset_ms: u64 },
     OutputAudioDelta { audio_b64: String },
-    SessionClosed,
+    SessionClosed { reason: Option<String>, usage_seconds: Option<f64> },
     Error { code: String, message: String },
     Other(String),
 }
@@ -125,7 +146,10 @@ pub fn parse_server_event(raw: &str) -> Result<LiveServerEvent, String> {
             if audio_b64.is_empty() { return Err("GPT-Live output audio event omitted delta.".into()); }
             LiveServerEvent::OutputAudioDelta { audio_b64 }
         }
-        "session.closed" => LiveServerEvent::SessionClosed,
+        "session.closed" => LiveServerEvent::SessionClosed {
+            reason: value.get("reason").and_then(JsonValue::as_str).map(str::to_string),
+            usage_seconds: value.pointer("/usage/seconds").and_then(JsonValue::as_f64),
+        },
         "error" => LiveServerEvent::Error {
             code: value.pointer("/error/code").and_then(JsonValue::as_str).unwrap_or("unknown_error").to_string(),
             message: value.pointer("/error/message").and_then(JsonValue::as_str).unwrap_or("GPT-Live reported an error.").to_string(),
@@ -319,6 +343,7 @@ impl LiveClientDelegationRouter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceReplyStatus {
+    Progress,
     Completed,
     Cancelled,
     Failed,
@@ -451,6 +476,23 @@ mod tests {
     }
 
     #[test]
+    fn commentary_is_split_into_safe_chunks_without_losing_words() {
+        let source = format!("{} {}", "word".repeat(400), "finish");
+        let chunks = split_commentary_chunks(&source);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 1400));
+        assert!(chunks.join(" ").ends_with("finish"));
+    }
+
+    #[test]
+    fn session_closed_parser_preserves_final_usage() {
+        let event = parse_server_event(r#"{"type":"session.closed","reason":"close_requested","usage":{"seconds":42.5}}"#).unwrap();
+        assert_eq!(event, LiveServerEvent::SessionClosed {
+            reason: Some("close_requested".into()),
+            usage_seconds: Some(42.5),
+        });
+    }
+
+    #[test]
     fn audio_and_commentary_events_validate_and_encode_payloads() {
         let audio = input_audio_append_event("audio-1", &[1, 2, 3, 4]).unwrap();
         assert_eq!(audio["audio"], "AQIDBA==");
@@ -564,6 +606,8 @@ pub struct VoiceSessionSnapshot {
     pub status: VoiceSessionStatus,
     pub user_transcript: String,
     pub assistant_transcript: String,
+    pub usage_seconds: Option<f64>,
+    pub close_reason: Option<String>,
 }
 
 #[cfg(target_os = "ios")]
@@ -591,6 +635,8 @@ impl VoiceSessionHandle {
             status: VoiceSessionStatus::Connecting,
             user_transcript: String::new(),
             assistant_transcript: String::new(),
+            usage_seconds: None,
+            close_reason: None,
         }));
         let worker_snapshot = snapshot.clone();
         let worker_commands = commands.clone();
@@ -623,6 +669,8 @@ impl VoiceSessionHandle {
             status: VoiceSessionStatus::Failed("Voice session state is unavailable.".into()),
             user_transcript: String::new(),
             assistant_transcript: String::new(),
+            usage_seconds: None,
+            close_reason: None,
         })
     }
 
@@ -736,12 +784,14 @@ fn run_live_session(
                 send_live_json(&mut socket, event)?;
             }
             while let Some(reply) = replies.pop_front() {
-                let event = commentary_append_event(
-                    &next_live_event_id(),
-                    &reply.delegation_id,
-                    &reply.text,
-                )?;
-                send_live_json(&mut socket, event)?;
+                for chunk in split_commentary_chunks(&reply.text) {
+                    let event = commentary_append_event(
+                        &next_live_event_id(),
+                        &reply.delegation_id,
+                        &chunk,
+                    )?;
+                    send_live_json(&mut socket, event)?;
+                }
             }
         }
 
@@ -776,15 +826,25 @@ fn run_live_session(
                         update_voice_snapshot(&snapshot, |state| state.assistant_transcript.push_str(&delta));
                     }
                     LiveServerEvent::DelegationCreated { delegation_id, target, offset_ms } => {
-                        if let Err(error) = router.handle(
+                        match router.handle(
                             LiveServerEvent::DelegationCreated { delegation_id: delegation_id.clone(), target, offset_ms },
                             &commands,
                         ) {
-                            let _ = replies.push(VoiceReply {
-                                delegation_id,
-                                status: VoiceReplyStatus::Failed,
-                                text: format!("I couldn't safely route that request to Studio: {error}"),
-                            });
+                            Ok(DelegationRouteResult::CommandQueued { .. }) => {
+                                let _ = replies.push(VoiceReply {
+                                    delegation_id,
+                                    status: VoiceReplyStatus::Progress,
+                                    text: "I'm sending that to the Studio agent now. I'll report back when it finishes.".into(),
+                                });
+                            }
+                            Err(error) => {
+                                let _ = replies.push(VoiceReply {
+                                    delegation_id,
+                                    status: VoiceReplyStatus::Failed,
+                                    text: format!("I couldn't safely route that request to Studio: {error}"),
+                                });
+                            }
+                            _ => {}
                         }
                     }
                     LiveServerEvent::OutputAudioDelta { audio_b64 } => {
@@ -792,14 +852,34 @@ fn run_live_session(
                             .map_err(|error| format!("Invalid GPT-Live output audio: {error}"))?;
                         rustudio_core::ios_ffi::voice_play_audio(&pcm);
                     }
-                    LiveServerEvent::SessionClosed => {
+                    LiveServerEvent::SessionClosed { reason, usage_seconds } => {
                         rustudio_core::ios_ffi::voice_stop_capture();
                         let _ = socket.close(None);
                         if let Some(error) = pending_failure.take() {
-                            update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Failed(error.clone()));
+                            update_voice_snapshot(&snapshot, |state| {
+                                state.status = VoiceSessionStatus::Failed(error.clone());
+                                state.usage_seconds = usage_seconds;
+                                state.close_reason = reason.clone();
+                            });
                             return Err(error);
                         }
-                        update_voice_snapshot(&snapshot, |state| state.status = VoiceSessionStatus::Closed);
+                        if closing && reason.as_deref() != Some("close_requested") {
+                            let error = format!(
+                                "GPT-Live session ended unexpectedly (reason: {}). Final usage may be incomplete.",
+                                reason.as_deref().unwrap_or("unknown")
+                            );
+                            update_voice_snapshot(&snapshot, |state| {
+                                state.status = VoiceSessionStatus::Failed(error.clone());
+                                state.usage_seconds = usage_seconds;
+                                state.close_reason = reason.clone();
+                            });
+                            return Err(error);
+                        }
+                        update_voice_snapshot(&snapshot, |state| {
+                            state.status = VoiceSessionStatus::Closed;
+                            state.usage_seconds = usage_seconds;
+                            state.close_reason = reason;
+                        });
                         return Ok(());
                     }
                     LiveServerEvent::Error { code, message } => {
