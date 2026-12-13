@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn commentary_is_split_into_safe_chunks_without_losing_words() {
-        let source = format!("{} {}", "word".repeat(400), "finish");
+        let source = format!("{} finish", vec!["word"; 400].join(" "));
         let chunks = split_commentary_chunks(&source);
         assert!(chunks.iter().all(|chunk| chunk.len() <= 1400));
         assert!(chunks.join(" ").ends_with("finish"));
@@ -744,7 +744,7 @@ fn run_live_session(
     use tungstenite::http::HeaderValue;
     use tungstenite::{connect, Message};
 
-    let mut request = gateway_url
+    let mut request = gateway_url.trim()
         .into_client_request()
         .map_err(|error| format!("Invalid GPT-Live gateway WebSocket URL: {error}"))?;
     let authorization = HeaderValue::from_str(&format!("Bearer {}", gateway_token.trim()))
@@ -863,7 +863,7 @@ fn run_live_session(
                             });
                             return Err(error);
                         }
-                        if closing && reason.as_deref() != Some("close_requested") {
+                        if !closing || reason.as_deref() != Some("close_requested") {
                             let error = format!(
                                 "GPT-Live session ended unexpectedly (reason: {}). Final usage may be incomplete.",
                                 reason.as_deref().unwrap_or("unknown")
