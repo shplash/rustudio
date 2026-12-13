@@ -186,22 +186,33 @@ impl LiveTranscriptBuffer {
     pub fn take_for_delegation(&mut self, offset_ms: u64) -> Option<String> {
         let mut text = String::new();
         let mut consumed = self.last_consumed_ms;
-        for fragment in &self.fragments {
-            if fragment.end_ms > offset_ms {
+        let mut retained = VecDeque::new();
+
+        while let Some(fragment) = self.fragments.pop_front() {
+            if fragment.end_ms <= self.last_consumed_ms {
                 continue;
             }
-            if fragment.start_ms >= self.last_consumed_ms {
-                text.push_str(&fragment.text);
-                consumed = consumed.max(fragment.end_ms);
+            if fragment.start_ms >= offset_ms {
+                retained.push_back(fragment);
+                retained.append(&mut self.fragments);
+                break;
+            }
+
+            // Include a fragment that overlaps the delegation offset in full.
+            // The API provides fragment-level, not word-level, timestamps.
+            text.push_str(&fragment.text);
+            consumed = consumed.max(fragment.end_ms);
+            if fragment.end_ms > offset_ms {
+                retained.append(&mut self.fragments);
+                break;
             }
         }
+
+        self.fragments = retained;
         if text.trim().is_empty() {
             return None;
         }
         self.last_consumed_ms = consumed;
-        while self.fragments.front().is_some_and(|fragment| fragment.end_ms <= consumed) {
-            self.fragments.pop_front();
-        }
         Some(text.trim().to_string())
     }
 }
@@ -523,6 +534,16 @@ mod tests {
         assert_eq!(delegated, LiveServerEvent::DelegationCreated { delegation_id: "item_123".into(), target: "client".into(), offset_ms: 1000 });
         assert_eq!(parse_server_event(r#"{"type":"future.event"}"#).unwrap(), LiveServerEvent::Other("future.event".into()));
         assert!(parse_server_event(r#"{"type":"session.started","session":{}}"#).is_err());
+    }
+
+    #[test]
+    fn transcript_buffer_consumes_fragment_overlapping_delegation_offset() {
+        let mut buffer = LiveTranscriptBuffer::default();
+        buffer.push(100, 200, "please ".into());
+        buffer.push(190, 260, "open the project".into());
+        buffer.push(270, 320, "and run tests".into());
+        assert_eq!(buffer.take_for_delegation(220).as_deref(), Some("please open the project"));
+        assert_eq!(buffer.take_for_delegation(350).as_deref(), Some("and run tests"));
     }
 
     #[test]
