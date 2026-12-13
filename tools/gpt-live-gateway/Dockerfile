@@ -8,5 +8,6 @@ FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 gateway
 COPY --from=build /app/target/release/rustudio-gpt-live-gateway /usr/local/bin/gateway
 USER gateway
+ENV RUSTUDIO_VOICE_GATEWAY_BIND=0.0.0.0:8787
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/gateway"]
