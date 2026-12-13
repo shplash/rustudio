@@ -1505,20 +1505,28 @@ impl Editor {
         // Voice transcripts are serialized onto the editor thread. Never pass a
         // voice interruption into cancel_active(): a Play/test/tool operation
         // keeps running, and the next utterance waits until the agent is idle.
-        if !self.assistant.is_busy() {
-            if let Some(command) = self.assistant.voice_commands.pop_front() {
-                if command.thread_id == self.assistant.active_thread_id {
-                    let delegation_id = command.delegation_id;
-                    let thread_id = command.thread_id;
-                    self.assistant_send_user_message(command.text);
-                    self.assistant.active_voice_delegation_id = delegation_id;
-                    self.assistant.active_voice_thread_id = Some(thread_id);
-                    self.assistant.voice_completion_pending = false;
-                } else {
-                    self.assistant.last_error = Some(
-                        "A queued voice request was discarded because its conversation changed."
-                            .into(),
-                    );
+        #[cfg(target_os = "ios")]
+        {
+            let voice_session_listening = self.assistant.voice_session.as_ref()
+                .is_some_and(|session| session.is_listening());
+            if !self.assistant.is_busy()
+                && self.assistant.active_voice_delegation_id.is_none()
+                && voice_session_listening
+            {
+                if let Some(command) = self.assistant.voice_commands.pop_front() {
+                    if command.thread_id == self.assistant.active_thread_id {
+                        let delegation_id = command.delegation_id;
+                        let thread_id = command.thread_id;
+                        self.assistant_send_user_message(command.text);
+                        self.assistant.active_voice_delegation_id = delegation_id;
+                        self.assistant.active_voice_thread_id = Some(thread_id);
+                        self.assistant.voice_completion_pending = false;
+                    } else {
+                        self.assistant.last_error = Some(
+                            "A queued voice request was discarded because its conversation changed."
+                                .into(),
+                        );
+                    }
                 }
             }
         }
