@@ -503,6 +503,17 @@ mod tests {
     }
 
     #[test]
+    fn clearing_pending_voice_commands_does_not_affect_already_popped_work() {
+        let queue = InboundCommandQueue::default();
+        queue.enqueue(command("active", "currently running")).unwrap();
+        queue.enqueue(command("pending", "waiting")).unwrap();
+        let active = queue.pop_front().unwrap();
+        queue.clear_pending();
+        assert_eq!(active.text, "currently running");
+        assert_eq!(queue.pending_len(), 0);
+    }
+
+    #[test]
     fn cloned_handles_share_the_same_queue() {
         let producer = InboundCommandQueue::default();
         let consumer = producer.clone();
@@ -555,6 +566,7 @@ impl VoiceSessionHandle {
         }));
         let worker_snapshot = snapshot.clone();
         let worker_commands = commands.clone();
+        let handle_commands = commands.clone();
         std::thread::Builder::new()
             .name("rustudio-gpt-live".into())
             .spawn(move || {
@@ -568,7 +580,7 @@ impl VoiceSessionHandle {
                 rustudio_core::ios_ffi::voice_stop_capture();
             })
             .map_err(|error| format!("Could not start GPT-Live worker: {error}"))?;
-        Ok(Self { stop_tx, snapshot, commands: worker_commands })
+        Ok(Self { stop_tx, snapshot, commands: handle_commands })
     }
 
     pub fn stop(&self) {
