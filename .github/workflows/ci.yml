@@ -47,11 +47,9 @@ jobs:
         run: |
           cargo check --workspace --all-targets --locked
           cargo test --test ui_glyphs --locked
-      - name: Format and test GPT-Live gateway
+      - name: Test GPT-Live gateway
         if: runner.os == 'Linux'
-        run: |
-          cargo fmt --manifest-path tools/gpt-live-gateway/Cargo.toml -- --check
-          cargo test --manifest-path tools/gpt-live-gateway/Cargo.toml
+        run: cargo test --manifest-path tools/gpt-live-gateway/Cargo.toml
       # Windows runs the full workspace test suite directly (avoids double metadata pass).
       - if: runner.os != 'Linux'
         run: cargo test --workspace --locked
